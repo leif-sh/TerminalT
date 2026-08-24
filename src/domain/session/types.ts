@@ -15,6 +15,9 @@ export interface SessionState {
   disconnectReason?: string
   reconnectGeneration?: number
   reconnecting?: boolean
+  autoReconnectAttempt?: number
+  autoReconnectAt?: string
+  autoReconnectCode?: string
 }
 
 export interface SessionOutputPayload {
@@ -26,6 +29,9 @@ export interface SessionStatusPayload {
   sessionId: string
   status: SessionStatus
   message?: string
+  reasonCode?: string
+  retryable?: boolean
+  intentional?: boolean
 }
 
 export interface TerminalSize {

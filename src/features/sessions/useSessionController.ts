@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useReducer } from 'react'
+import { useCallback, useEffect, useReducer, useRef } from 'react'
 import type { SessionState, SessionStatusPayload } from '../../domain/session/types'
 import {
   closeSession as closeRuntimeSession,
+  autoReconnectSavedConnection,
   connectSavedConnection,
   connectSsh,
   listenToSessionStatus,
@@ -11,6 +12,7 @@ import {
   type KeepaliveOptions,
 } from '../../lib/ipc'
 import type { ConnectionDraft, ConnectionRequest, HostKeyApproval } from '../../domain/connection/types'
+import type { TerminalSettings } from '../../domain/terminal/settings'
 
 export type SessionReconnectSource =
   | { kind: 'saved'; connectionId: string; draft: ConnectionDraft }
@@ -20,6 +22,9 @@ export interface ManagedSession extends SessionState {
   reconnectSource: SessionReconnectSource
   reconnectGeneration: number
   reconnecting: boolean
+  autoReconnectAttempt?: number
+  autoReconnectAt?: string
+  autoReconnectCode?: string
 }
 
 interface SessionControllerState {
@@ -39,6 +44,8 @@ type SessionAction =
   | { type: 'reconnect-started'; sessionId: string }
   | { type: 'reconnected'; sessionId: string; session: SessionState }
   | { type: 'reconnect-failed'; sessionId: string; message: string }
+  | { type: 'reconnect-scheduled'; sessionId: string; attempt: number; reconnectAt: string; code?: string }
+  | { type: 'reconnect-cancelled'; sessionId: string }
 
 export const initialSessionControllerState: SessionControllerState = {
   sessions: [],
@@ -102,6 +109,7 @@ export function sessionReducer(
               lastError: undefined,
               reconnecting: true,
               reconnectGeneration: session.reconnectGeneration + 1,
+              autoReconnectAt: undefined,
             }
           : session),
       }
@@ -118,6 +126,9 @@ export function sessionReducer(
               reconnecting: false,
               lastError: undefined,
               disconnectReason: undefined,
+              autoReconnectAttempt: undefined,
+              autoReconnectAt: undefined,
+              autoReconnectCode: undefined,
             }
           : session),
       }
@@ -128,27 +139,36 @@ export function sessionReducer(
           ? { ...session, status: 'failed', reconnecting: false, lastError: action.message }
           : session),
       }
+    case 'reconnect-scheduled':
+      return {
+        ...state,
+        sessions: state.sessions.map((session) => session.id === action.sessionId ? {
+          ...session,
+          reconnecting: false,
+          autoReconnectAttempt: action.attempt,
+          autoReconnectAt: action.reconnectAt,
+          autoReconnectCode: action.code,
+        } : session),
+      }
+    case 'reconnect-cancelled':
+      return {
+        ...state,
+        sessions: state.sessions.map((session) => session.id === action.sessionId ? {
+          ...session,
+          autoReconnectAt: undefined,
+          autoReconnectCode: 'RECONNECT-NOT-ALLOWED',
+        } : session),
+      }
   }
 }
 
-export function useSessionController() {
+export function useSessionController(settings?: Pick<TerminalSettings, 'autoReconnectEnabled' | 'autoReconnectMaxAttempts' | 'autoReconnectBaseDelaySeconds' | 'keepaliveEnabled' | 'keepaliveSeconds'>) {
   const [state, dispatch] = useReducer(sessionReducer, initialSessionControllerState)
-
-  useEffect(() => {
-    let disposed = false
-    let unlisten: (() => void) | undefined
-    void listenToSessionStatus((payload) => {
-      if (!disposed) dispatch({ type: 'status-changed', payload })
-    }).then((cleanup) => {
-      if (disposed) cleanup()
-      else unlisten = cleanup
-    })
-
-    return () => {
-      disposed = true
-      unlisten?.()
-    }
-  }, [])
+  const sessionsRef = useRef(state.sessions)
+  const settingsRef = useRef(settings)
+  const reconnectTimers = useRef(new Map<string, number>())
+  sessionsRef.current = state.sessions
+  settingsRef.current = settings
 
   const startSavedSession = useCallback(async (
     operationId: string,
@@ -176,6 +196,12 @@ export function useSessionController() {
           reconnecting: false,
         },
       })
+      return {
+        ...session,
+        reconnectSource: { kind: 'saved', connectionId, draft: reconnectDraft } as const,
+        reconnectGeneration: 0,
+        reconnecting: false,
+      }
     } catch (error) {
       dispatch({ type: 'create-failed', message: normalizeCommandError(error).message })
       throw error
@@ -200,6 +226,12 @@ export function useSessionController() {
           reconnecting: false,
         },
       })
+      return {
+        ...session,
+        reconnectSource: { kind: 'request', draft: reconnectDraft } as const,
+        reconnectGeneration: 0,
+        reconnecting: false,
+      }
     } catch (error) {
       dispatch({ type: 'create-failed', message: normalizeCommandError(error).message })
       throw error
@@ -207,9 +239,84 @@ export function useSessionController() {
   }, [])
 
   const closeSession = useCallback(async (sessionId: string) => {
-    await closeRuntimeSession(sessionId)
+    const timer = reconnectTimers.current.get(sessionId)
+    if (timer) window.clearTimeout(timer)
+    reconnectTimers.current.delete(sessionId)
+    try {
+      await closeRuntimeSession(sessionId)
+    } catch (cause) {
+      if (normalizeCommandError(cause).code !== 'SESSION-NOT-FOUND') throw cause
+    }
     dispatch({ type: 'closed', sessionId })
   }, [])
+
+  const scheduleAutoReconnect = useCallback((sessionId: string, attempt: number, reasonCode?: string) => {
+    const session = sessionsRef.current.find((candidate) => candidate.id === sessionId)
+    const currentSettings = settingsRef.current
+    if (!session || session.reconnectSource.kind !== 'saved' || !currentSettings?.autoReconnectEnabled) return
+    if (attempt > currentSettings.autoReconnectMaxAttempts) {
+      dispatch({ type: 'reconnect-failed', sessionId, message: '自动重连已达到次数上限（RECONNECT-LIMIT-REACHED）' })
+      return
+    }
+    const delaySeconds = Math.min(60, currentSettings.autoReconnectBaseDelaySeconds * (2 ** (attempt - 1)))
+    const reconnectAt = new Date(Date.now() + delaySeconds * 1000).toISOString()
+    dispatch({ type: 'reconnect-scheduled', sessionId, attempt, reconnectAt, code: reasonCode })
+    const previous = reconnectTimers.current.get(sessionId)
+    if (previous) window.clearTimeout(previous)
+    reconnectTimers.current.set(sessionId, window.setTimeout(async () => {
+      reconnectTimers.current.delete(sessionId)
+      dispatch({ type: 'reconnect-started', sessionId })
+      const latest = sessionsRef.current.find((candidate) => candidate.id === sessionId)
+      const latestSettings = settingsRef.current
+      if (!latest || latest.reconnectSource.kind !== 'saved' || !latestSettings?.autoReconnectEnabled) return
+      try {
+        const reconnected = await autoReconnectSavedConnection(
+          crypto.randomUUID(), sessionId, latest.reconnectSource.connectionId,
+          { enabled: latestSettings.keepaliveEnabled, seconds: latestSettings.keepaliveSeconds },
+        )
+        dispatch({ type: 'reconnected', sessionId, session: reconnected })
+      } catch (cause) {
+        const commandError = normalizeCommandError(cause)
+        if (commandError.retryable) scheduleAutoReconnect(sessionId, attempt + 1, commandError.code)
+        else dispatch({ type: 'reconnect-failed', sessionId, message: `${commandError.message}（${commandError.code}）` })
+      }
+    }, delaySeconds * 1000))
+  }, [])
+
+  const cancelAutoReconnect = useCallback((sessionId: string) => {
+    const timer = reconnectTimers.current.get(sessionId)
+    if (timer) window.clearTimeout(timer)
+    reconnectTimers.current.delete(sessionId)
+    dispatch({ type: 'reconnect-cancelled', sessionId })
+  }, [])
+
+  useEffect(() => {
+    let disposed = false
+    let unlisten: (() => void) | undefined
+    const activeTimers = reconnectTimers.current
+    void listenToSessionStatus((payload) => {
+      if (disposed) return
+      dispatch({ type: 'status-changed', payload })
+      if (payload.status === 'disconnected' && payload.retryable && !payload.intentional) {
+        scheduleAutoReconnect(payload.sessionId, 1, payload.reasonCode)
+      }
+    }).then((cleanup) => { if (disposed) cleanup(); else unlisten = cleanup })
+    return () => {
+      disposed = true
+      unlisten?.()
+      activeTimers.forEach((timer) => window.clearTimeout(timer))
+      activeTimers.clear()
+    }
+  }, [scheduleAutoReconnect])
+
+  useEffect(() => {
+    if (settings?.autoReconnectEnabled !== false) return
+    reconnectTimers.current.forEach((timer, sessionId) => {
+      window.clearTimeout(timer)
+      dispatch({ type: 'reconnect-cancelled', sessionId })
+    })
+    reconnectTimers.current.clear()
+  }, [settings?.autoReconnectEnabled])
 
   const activateSession = useCallback((sessionId: string) => {
     dispatch({ type: 'activated', sessionId })
@@ -221,6 +328,9 @@ export function useSessionController() {
     request: ConnectionRequest,
     approval: HostKeyApproval,
   ) => {
+    const timer = reconnectTimers.current.get(sessionId)
+    if (timer) window.clearTimeout(timer)
+    reconnectTimers.current.delete(sessionId)
     dispatch({ type: 'reconnect-started', sessionId })
     try {
       const session = await reconnectSsh(operationId, sessionId, request, approval)
@@ -239,6 +349,9 @@ export function useSessionController() {
     approval: HostKeyApproval,
     keepalive: KeepaliveOptions,
   ) => {
+    const timer = reconnectTimers.current.get(sessionId)
+    if (timer) window.clearTimeout(timer)
+    reconnectTimers.current.delete(sessionId)
     dispatch({ type: 'reconnect-started', sessionId })
     try {
       const session = await reconnectSavedConnection(
@@ -264,5 +377,6 @@ export function useSessionController() {
     reconnectSavedSession,
     closeSession,
     activateSession,
+    cancelAutoReconnect,
   }
 }

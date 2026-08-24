@@ -23,6 +23,9 @@ pub struct AppSettings {
     pub connection_timeout_seconds: u64,
     pub keepalive_enabled: bool,
     pub keepalive_seconds: u64,
+    pub auto_reconnect_enabled: bool,
+    pub auto_reconnect_max_attempts: u8,
+    pub auto_reconnect_base_delay_seconds: u8,
     pub default_download_directory: String,
     pub check_updates_on_startup: bool,
     pub last_update_check_at: Option<String>,
@@ -44,6 +47,9 @@ impl Default for AppSettings {
             connection_timeout_seconds: 15,
             keepalive_enabled: true,
             keepalive_seconds: 30,
+            auto_reconnect_enabled: false,
+            auto_reconnect_max_attempts: 3,
+            auto_reconnect_base_delay_seconds: 2,
             default_download_directory: String::new(),
             check_updates_on_startup: true,
             last_update_check_at: None,
@@ -80,6 +86,11 @@ impl AppSettings {
         }
         if self.keepalive_enabled && !(5..=300).contains(&self.keepalive_seconds) {
             return Err(AppError::validation("Keepalive 间隔必须为 5～300 秒"));
+        }
+        if !(1..=10).contains(&self.auto_reconnect_max_attempts)
+            || !(1..=30).contains(&self.auto_reconnect_base_delay_seconds)
+        {
+            return Err(AppError::validation("自动重连次数或退避间隔无效"));
         }
         if self
             .last_update_check_at

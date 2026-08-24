@@ -1085,17 +1085,17 @@ async fn run_session(
     let mut output_flush = tokio::time::interval(Duration::from_millis(16));
     output_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     output_flush.tick().await;
-    let final_message = loop {
+    let (final_message, reason_code, retryable, intentional) = loop {
         tokio::select! {
             _ = output_flush.tick(), if !output_buffer.is_empty() => {
                 if let Err(error) = emit_terminal_output(&app, &session_id, std::mem::take(&mut output_buffer)) {
-                    break format!("终端数据发送失败：{}", error.message);
+                    break (format!("终端数据发送失败：{}", error.message), "TERMINAL-OUTPUT-FAILED", false, false);
                 }
             }
             command = commands.recv() => match command {
                 Some(SessionCommand::Data(data)) => {
                     if let Err(error) = writer.data_bytes(data).await {
-                        break format!("网络写入失败：{error}");
+                        break (format!("网络写入失败：{error}"), "NETWORK-WRITE-FAILED", true, false);
                     }
                 }
                 Some(SessionCommand::Resize { columns, rows }) => {
@@ -1152,7 +1152,7 @@ async fn run_session(
                 }
                 Some(SessionCommand::Close) | None => {
                     let _ = writer.close().await;
-                    break "会话已关闭".to_owned();
+                    break ("会话已关闭".to_owned(), "USER-CLOSED", false, true);
                 }
             },
             completed = transfer_handles.join_next(), if !transfer_handles.is_empty() => {
@@ -1165,21 +1165,21 @@ async fn run_session(
                     output_buffer.extend_from_slice(&data);
                     if output_buffer.len() >= 64 * 1024 {
                         if let Err(error) = emit_terminal_output(&app, &session_id, std::mem::take(&mut output_buffer)) {
-                            break format!("终端数据发送失败：{}", error.message);
+                            break (format!("终端数据发送失败：{}", error.message), "TERMINAL-OUTPUT-FAILED", false, false);
                         }
                     }
                 }
                 Some(ChannelMsg::ExitStatus { exit_status }) => {
-                    break format!("远端 Shell 已退出，状态码 {exit_status}");
+                    break (format!("远端 Shell 已退出，状态码 {exit_status}"), "REMOTE-SHELL-EXITED", false, false);
                 }
                 Some(ChannelMsg::Eof) => {
-                    break "远端 Shell 已结束输出".to_owned();
+                    break ("远端 Shell 已结束输出".to_owned(), "REMOTE-SHELL-EOF", false, false);
                 }
                 Some(ChannelMsg::Close) => {
-                    break "服务器已关闭当前会话".to_owned();
+                    break ("服务器已关闭当前会话".to_owned(), "REMOTE-CLOSED", true, false);
                 }
                 None => {
-                    break "网络连接已中断或服务器已关闭会话".to_owned();
+                    break ("网络连接已中断或服务器已关闭会话".to_owned(), "NETWORK-DISCONNECTED", true, false);
                 }
                 _ => {}
             }
@@ -1208,6 +1208,9 @@ async fn run_session(
             session_id: session_id.clone(),
             status: SessionStatus::Disconnected,
             message: Some(final_message.clone()),
+            reason_code: Some(reason_code),
+            retryable,
+            intentional,
         },
     );
     app.state::<crate::diagnostics::DiagnosticLog>().record(

@@ -13,6 +13,7 @@ interface TerminalViewProps {
   active: boolean
   settings: TerminalSettings
   onReconnect: () => void
+  onCancelAutoReconnect?: () => void
 }
 
 interface SearchResult {
@@ -25,7 +26,7 @@ interface ContextMenuPosition {
   y: number
 }
 
-export function TerminalView({ session, active, settings, onReconnect }: TerminalViewProps) {
+export function TerminalView({ session, active, settings, onReconnect, onCancelAutoReconnect }: TerminalViewProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const terminalRef = useRef<Terminal | undefined>(undefined)
   const fitAddonRef = useRef<FitAddon | undefined>(undefined)
@@ -38,6 +39,7 @@ export function TerminalView({ session, active, settings, onReconnect }: Termina
   const [searchResult, setSearchResult] = useState<SearchResult>({ index: -1, count: 0 })
   const [pendingPaste, setPendingPaste] = useState<string>()
   const [contextMenu, setContextMenu] = useState<ContextMenuPosition>()
+  const [, setClock] = useState(0)
 
   statusRef.current = session.status
 
@@ -150,6 +152,12 @@ export function TerminalView({ session, active, settings, onReconnect }: Termina
   }, [session.reconnectGeneration])
 
   useEffect(() => {
+    if (!session.autoReconnectAt) return
+    const timer = window.setInterval(() => setClock((value) => value + 1), 250)
+    return () => window.clearInterval(timer)
+  }, [session.autoReconnectAt])
+
+  useEffect(() => {
     if (active && !searchOpen) terminalRef.current?.focus()
   }, [active, searchOpen])
 
@@ -179,7 +187,7 @@ export function TerminalView({ session, active, settings, onReconnect }: Termina
   }
 
   return (
-    <section className={`terminal-pane terminal-theme-${settings.theme}`} hidden={!active}>
+    <section className={`terminal-pane terminal-theme-${settings.theme}`}>
       {searchOpen && (
         <div className="terminal-search" role="search">
           <input
@@ -199,9 +207,9 @@ export function TerminalView({ session, active, settings, onReconnect }: Termina
       )}
       {session.status !== 'connected' && (
         <div className="terminal-disconnected" role="status">
-          <strong>{session.reconnecting ? '正在重新连接' : session.status === 'failed' ? '连接失败' : '会话已断开'}</strong>
-          <span>{session.reconnecting ? '正在创建全新的 SSH session、PTY 和 Shell…' : session.lastError ?? session.disconnectReason ?? '远端会话不可用'}</span>
-          {!session.reconnecting && <button type="button" onClick={onReconnect}>重新连接</button>}
+          <strong>{session.reconnecting ? '正在重新连接' : session.autoReconnectAt ? `自动重连 ${session.autoReconnectAttempt ?? 1}` : session.status === 'failed' ? '连接失败' : '会话已断开'}</strong>
+          <span>{session.reconnecting ? '正在创建全新的 SSH session、PTY 和 Shell…' : session.autoReconnectAt ? `${Math.max(0, Math.ceil((Date.parse(session.autoReconnectAt) - Date.now()) / 1000))} 秒后重试 · ${session.autoReconnectCode ?? 'NETWORK-DISCONNECTED'}` : session.lastError ?? session.disconnectReason ?? '远端会话不可用'}</span>
+          {!session.reconnecting && <div>{session.autoReconnectAt && onCancelAutoReconnect && <button type="button" onClick={onCancelAutoReconnect}>取消自动重连</button>}<button type="button" onClick={onReconnect}>立即重试</button></div>}
         </div>
       )}
       <div

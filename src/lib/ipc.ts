@@ -23,6 +23,7 @@ import type {
   AuthenticationPromptResponse,
 } from '../domain/connection/types'
 import type { TerminalSettings } from '../domain/terminal/settings'
+import type { WorkspaceSnapshot } from '../domain/workspace/types'
 import type { RemoteDirectoryListing, TransferConflictPolicy, TransferDirection, TransferProgressPayload, TransferTask } from '../domain/sftp/types'
 import type { SaveTunnelRequest, TunnelProfile, TunnelRuntimeState, TunnelStatusPayload } from '../domain/tunnel/types'
 
@@ -43,6 +44,11 @@ export interface AppCommandError {
 export interface KeepaliveOptions {
   enabled: boolean
   seconds: number
+}
+
+export interface WorkspaceLoadResult {
+  snapshot: WorkspaceSnapshot
+  warningCode?: 'WORKSPACE-SCHEMA-INVALID'
 }
 
 type OutputHandler = (payload: SessionOutputPayload) => void
@@ -100,6 +106,23 @@ export async function saveSettings(settings: TerminalSettings): Promise<void> {
 
 export async function saveWindowState(state: { x: number; y: number; width: number; height: number; maximized: boolean }): Promise<void> {
   if (isTauriRuntime()) await invoke('save_window_state', { state })
+}
+
+export async function loadWorkspace(): Promise<WorkspaceLoadResult> {
+  if (!isTauriRuntime()) {
+    try {
+      const snapshot = JSON.parse(localStorage.getItem('terminalt-workspace-v1') ?? 'null') as WorkspaceSnapshot | null
+      return { snapshot: snapshot ?? { schemaVersion: 1, tabs: [], recentlyClosed: [] } }
+    } catch {
+      return { snapshot: { schemaVersion: 1, tabs: [], recentlyClosed: [] }, warningCode: 'WORKSPACE-SCHEMA-INVALID' }
+    }
+  }
+  return invoke<WorkspaceLoadResult>('load_workspace')
+}
+
+export async function saveWorkspace(snapshot: WorkspaceSnapshot): Promise<void> {
+  if (!isTauriRuntime()) { localStorage.setItem('terminalt-workspace-v1', JSON.stringify(snapshot)); return }
+  await invoke('save_workspace', { snapshot })
 }
 
 export async function listConnectionAssets(): Promise<ConnectionAssetSnapshot> {
@@ -309,7 +332,7 @@ export async function resizeMockSession(
 export async function closeMockSession(sessionId: string): Promise<void> {
   if (!isTauriRuntime()) {
     browserStatusHandlers.forEach((handler) =>
-      handler({ sessionId, status: 'disconnected', message: '会话已关闭' }),
+      handler({ sessionId, status: 'disconnected', message: '会话已关闭', reasonCode: 'USER-CLOSED', retryable: false, intentional: true }),
     )
     return
   }
@@ -471,6 +494,20 @@ export async function reconnectSavedConnection(
     operationId,
     request: { sessionId, connectionId, temporarySecret, approval, keepalive },
   })
+}
+
+export async function autoReconnectSavedConnection(
+  operationId: string,
+  sessionId: string,
+  connectionId: string,
+  keepalive: KeepaliveOptions,
+): Promise<SessionState> {
+  if (!isTauriRuntime()) {
+    const profile = readPreviewAssets().connections.find((item) => item.id === connectionId)
+    if (!profile) throw { code: 'WORKSPACE-CONNECTION-MISSING', category: 'workspace', message: '保存的连接已不存在', retryable: false }
+    return reconnectSsh(operationId, sessionId, toPreviewRequest(profile), { fingerprintSha256: 'SHA256:BrowserPreviewFingerprint', action: 'useTrusted' })
+  }
+  return invoke<SessionState>('auto_reconnect_saved_connection', { operationId, sessionId, connectionId, keepalive })
 }
 
 function toPreviewRequest(profile: ConnectionProfile, secret?: string): ConnectionRequest {

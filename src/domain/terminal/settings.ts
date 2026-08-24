@@ -14,6 +14,9 @@ export interface TerminalSettings {
   confirmCloseSession: boolean
   keepaliveEnabled: boolean
   keepaliveSeconds: number
+  autoReconnectEnabled: boolean
+  autoReconnectMaxAttempts: number
+  autoReconnectBaseDelaySeconds: number
   connectionTimeoutSeconds: number
   defaultDownloadDirectory: string
   checkUpdatesOnStartup: boolean
@@ -33,6 +36,9 @@ export const defaultTerminalSettings: TerminalSettings = {
   confirmCloseSession: true,
   keepaliveEnabled: true,
   keepaliveSeconds: 30,
+  autoReconnectEnabled: false,
+  autoReconnectMaxAttempts: 3,
+  autoReconnectBaseDelaySeconds: 2,
   connectionTimeoutSeconds: 15,
   defaultDownloadDirectory: '',
   checkUpdatesOnStartup: true,
@@ -82,6 +88,11 @@ export function normalizeTerminalSettings(value: unknown): TerminalSettings {
       ? input.keepaliveEnabled
       : defaultTerminalSettings.keepaliveEnabled,
     keepaliveSeconds: clampNumber(input.keepaliveSeconds, 5, 300, defaultTerminalSettings.keepaliveSeconds),
+    autoReconnectEnabled: typeof input.autoReconnectEnabled === 'boolean'
+      ? input.autoReconnectEnabled
+      : defaultTerminalSettings.autoReconnectEnabled,
+    autoReconnectMaxAttempts: clampNumber(input.autoReconnectMaxAttempts, 1, 10, defaultTerminalSettings.autoReconnectMaxAttempts),
+    autoReconnectBaseDelaySeconds: clampNumber(input.autoReconnectBaseDelaySeconds, 1, 30, defaultTerminalSettings.autoReconnectBaseDelaySeconds),
     connectionTimeoutSeconds: clampNumber(input.connectionTimeoutSeconds, 5, 60, defaultTerminalSettings.connectionTimeoutSeconds),
     defaultDownloadDirectory: typeof input.defaultDownloadDirectory === 'string' ? input.defaultDownloadDirectory : '',
     checkUpdatesOnStartup: typeof input.checkUpdatesOnStartup === 'boolean'

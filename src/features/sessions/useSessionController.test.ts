@@ -62,4 +62,16 @@ describe('session reconnect state', () => {
       reconnectSource: original.reconnectSource,
     })
   })
+
+  it('tracks bounded auto reconnect scheduling without changing another session', () => {
+    const first = session('first')
+    const second = session('second')
+    const state = { ...initialSessionControllerState, sessions: [first, second], activeSessionId: 'first' }
+    const scheduled = sessionReducer(state, {
+      type: 'reconnect-scheduled', sessionId: 'first', attempt: 2,
+      reconnectAt: '2026-08-12T00:00:04.000Z', code: 'NETWORK-DISCONNECTED',
+    })
+    expect(scheduled.sessions[0]).toMatchObject({ autoReconnectAttempt: 2, autoReconnectCode: 'NETWORK-DISCONNECTED' })
+    expect(scheduled.sessions[1]).toEqual(second)
+  })
 })

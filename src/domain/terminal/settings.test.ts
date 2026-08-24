@@ -29,6 +29,14 @@ describe('terminal settings', () => {
     })
   })
 
+  it('keeps auto reconnect opt-in and clamps its retry policy', () => {
+    expect(normalizeTerminalSettings({ autoReconnectEnabled: true, autoReconnectMaxAttempts: 99, autoReconnectBaseDelaySeconds: 0 })).toMatchObject({
+      autoReconnectEnabled: true,
+      autoReconnectMaxAttempts: 10,
+      autoReconnectBaseDelaySeconds: 1,
+    })
+  })
+
   it('normalizes connection timeout and download directory', () => {
     expect(normalizeTerminalSettings({ connectionTimeoutSeconds: 90, defaultDownloadDirectory: 'D:\\Downloads' })).toMatchObject({
       connectionTimeoutSeconds: 60,

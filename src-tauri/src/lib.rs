@@ -13,17 +13,19 @@ mod ssh_client;
 mod transfer_registry;
 mod tunnel;
 mod updater;
+mod workspace;
 
 use chrono::Utc;
 use error::AppError;
 use models::{
-    AgentIdentityInfo, AssetTransferSummary, AuthenticationPromptResponse, ConnectionAssetSnapshot,
-    ConnectionGroup, ConnectionProfile, ConnectionProgressPayload, ConnectionRequest,
-    ConnectionTestResult, GroupNameRequest, HealthResponse, HostKeyApproval, HostKeyInspection,
-    JumpHostRequest, KeepaliveSettings, ReconnectSavedSessionRequest, RemoteDirectoryListing,
-    SaveConnectionRequest, SaveTunnelRequest, SavedSessionRequest, SessionOutputPayload,
-    SessionState, SessionStatus, SessionStatusPayload, TransferConflictPolicy, TransferDirection,
-    TransferTask, TunnelProfile, TunnelRuntimeState, WindowState,
+    AgentIdentityInfo, AssetTransferSummary, AuthType, AuthenticationPromptResponse,
+    ConnectionAssetSnapshot, ConnectionGroup, ConnectionProfile, ConnectionProgressPayload,
+    ConnectionRequest, ConnectionTestResult, GroupNameRequest, HealthResponse, HostKeyAction,
+    HostKeyApproval, HostKeyInspection, HostKeyStatus, JumpHostRequest, KeepaliveSettings,
+    ReconnectSavedSessionRequest, RemoteDirectoryListing, SaveConnectionRequest, SaveTunnelRequest,
+    SavedSessionRequest, SessionOutputPayload, SessionState, SessionStatus, SessionStatusPayload,
+    TransferConflictPolicy, TransferDirection, TransferTask, TunnelProfile, TunnelRuntimeState,
+    WindowState,
 };
 use session::{OperationRegistry, SessionCommand, SessionRegistry};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -56,6 +58,21 @@ fn save_window_state(
     state: WindowState,
 ) -> Result<(), AppError> {
     store.save_window(&state)
+}
+
+#[tauri::command]
+fn load_workspace(
+    store: State<'_, workspace::WorkspaceStore>,
+) -> Result<workspace::WorkspaceLoadResult, AppError> {
+    store.load()
+}
+
+#[tauri::command]
+fn save_workspace(
+    store: State<'_, workspace::WorkspaceStore>,
+    snapshot: workspace::WorkspaceSnapshot,
+) -> Result<(), AppError> {
+    store.save(&snapshot)
 }
 
 #[tauri::command]
@@ -315,6 +332,9 @@ async fn run_mock_session(app: AppHandle, session_id: String, cancellation: ones
         session_id: session_id.clone(),
         status: SessionStatus::Connected,
         message: None,
+        reason_code: None,
+        retryable: false,
+        intentional: false,
     };
     if let Err(error) = app.emit(SESSION_STATUS_EVENT, status) {
         log::warn!("failed to emit mock session status: {error}");
@@ -392,6 +412,9 @@ fn close_mock_session(
         session_id,
         status: SessionStatus::Disconnected,
         message: Some("会话已关闭".to_owned()),
+        reason_code: Some("USER-CLOSED"),
+        retryable: false,
+        intentional: true,
     };
     app.emit(SESSION_STATUS_EVENT, payload)
         .map_err(|error| AppError::event_delivery_failed(SESSION_STATUS_EVENT, error))
@@ -939,6 +962,71 @@ async fn reconnect_saved_connection(
     Ok(session)
 }
 
+#[tauri::command]
+async fn auto_reconnect_saved_connection(
+    app: AppHandle,
+    operations: State<'_, OperationRegistry>,
+    store: State<'_, assets::AssetStore>,
+    operation_id: String,
+    session_id: String,
+    connection_id: String,
+    keepalive: Option<KeepaliveSettings>,
+) -> Result<SessionState, AppError> {
+    let connection = prepare_saved_connection(&app, &store, &connection_id, None, keepalive)?;
+    if requires_interactive_authentication(&connection) {
+        return Err(AppError::workspace(
+            "RECONNECT-NOT-ALLOWED",
+            "该连接需要交互认证，请手动重新连接",
+            "keyboard-interactive authentication cannot run during automatic reconnect",
+            false,
+        ));
+    }
+    let cancellation = operations.register(operation_id.clone())?;
+    let inspection = tokio::select! {
+        result = ssh_client::inspect_route_host_key(
+            app.clone(), operation_id.clone(), connection.clone(), known_hosts_path(&app)?,
+        ) => result,
+        _ = cancellation => Err(AppError::cancelled()),
+    };
+    operations.finish(&operation_id)?;
+    let inspection = inspection?;
+    if inspection.status != HostKeyStatus::Trusted {
+        return Err(AppError::workspace(
+            "RECONNECT-NOT-ALLOWED",
+            "自动重连已停止，需要重新确认主机密钥",
+            format!("host key status is {:?}", inspection.status),
+            false,
+        ));
+    }
+    let approval = HostKeyApproval {
+        fingerprint_sha256: inspection.fingerprint_sha256,
+        action: HostKeyAction::UseTrusted,
+    };
+    let pool_key = saved_pool_key(&connection_id, &connection, &approval.fingerprint_sha256);
+    let session = reconnect_ssh_with_pool_key(
+        app,
+        operations,
+        operation_id,
+        session_id,
+        connection,
+        approval,
+        Some(pool_key),
+    )
+    .await?;
+    if let Err(error) = store.mark_connected(&connection_id) {
+        log::warn!("failed to update last-connected timestamp: {}", error.code);
+    }
+    Ok(session)
+}
+
+fn requires_interactive_authentication(connection: &ConnectionRequest) -> bool {
+    connection.auth_type == AuthType::KeyboardInteractive
+        || connection
+            .jump_hosts
+            .iter()
+            .any(|jump| requires_interactive_authentication(&jump.connection))
+}
+
 fn apply_keepalive(request: &mut ConnectionRequest, settings: Option<KeepaliveSettings>) {
     if let Some(settings) = settings {
         request.keepalive_enabled = settings.enabled;
@@ -1107,6 +1195,9 @@ pub fn run() {
                 credentials::system_vault(),
             ));
             app.manage(settings::SettingsStore::new(data_dir.join("settings.json")));
+            app.manage(workspace::WorkspaceStore::new(
+                data_dir.join("workspace.json"),
+            ));
             app.manage(transfer_registry::TransferRegistry::new(
                 data_dir.join("transfers.json"),
             ));
@@ -1160,6 +1251,8 @@ pub fn run() {
             load_settings,
             save_settings,
             save_window_state,
+            load_workspace,
+            save_workspace,
             diagnostics_path,
             clear_diagnostics,
             export_diagnostics,
@@ -1206,6 +1299,7 @@ pub fn run() {
             connect_saved_connection,
             reconnect_ssh,
             reconnect_saved_connection,
+            auto_reconnect_saved_connection,
             respond_authentication_prompt,
             list_ssh_agent_identities,
             cancel_operation,

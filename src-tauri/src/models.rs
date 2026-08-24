@@ -41,6 +41,9 @@ pub struct SessionStatusPayload {
     pub session_id: String,
     pub status: SessionStatus,
     pub message: Option<String>,
+    pub reason_code: Option<&'static str>,
+    pub retryable: bool,
+    pub intentional: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -496,7 +499,7 @@ pub struct HostKeyInspection {
     pub previous_fingerprint_sha256: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum HostKeyStatus {
     Trusted,

@@ -154,6 +154,15 @@ impl AppError {
         )
     }
 
+    pub fn workspace(
+        code: &'static str,
+        message: impl Into<String>,
+        details: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        Self::new(code, "workspace", message, Some(details.into()), retryable)
+    }
+
     fn new(
         code: &'static str,
         category: &'static str,

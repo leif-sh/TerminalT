@@ -116,10 +116,14 @@
 .prototype-card .quick-target { grid-column: 1 / -1; width: 100%; }
 .quick-error { grid-column: 1 / -1; color: #fb8da0 !important; }
 
-.workspace { min-width: 0; flex: 1; display: grid; grid-template-rows: 68px auto minmax(0, 1fr) 32px; overflow: hidden; }
+.workspace { min-width: 0; flex: 1; display: grid; grid-template-rows: 68px 43px minmax(0, 1fr) 32px; overflow: hidden; }
 .workspace-toolbar { display: flex; align-items: center; justify-content: space-between; padding: 0 22px; border-bottom: 1px solid var(--border); background: rgba(4, 12, 23, .7); }
 .workspace-toolbar > div { display: grid; gap: 5px; }
-.workspace-toolbar > .workspace-actions { display: flex; gap: 8px; }
+.workspace-toolbar > .workspace-actions { display: flex; align-items: center; gap: 6px; }
+.layout-template { display: flex !important; gap: 2px !important; padding: 3px; border: 1px solid rgba(71, 117, 178, .3); border-radius: 7px; background: rgba(8, 23, 42, .72); }
+.layout-template button { width: 25px; height: 27px; border: 0; border-radius: 4px; color: #607895; background: transparent; cursor: pointer; font: 9px Consolas, monospace; }
+.layout-template button:hover { color: #d7e6fa; background: rgba(52, 102, 179, .28); }
+.split-glyph { color: #6fa5ff; font-size: 14px; line-height: 1; }
 .toolbar-button { min-height: 36px; display: inline-flex; align-items: center; gap: 7px; border: 1px solid rgba(71, 117, 178, .42); border-radius: 8px; padding: 0 12px; color: #8298b5; background: rgba(12, 31, 54, .58); cursor: pointer; font-size: 11px; }
 .toolbar-button:hover, .toolbar-button.active { color: #d8e7fa; border-color: #326ecb; background: rgba(31, 79, 148, .34); }
 .toolbar-button:disabled { opacity: .42; cursor: default; }
@@ -132,16 +136,51 @@
 .primary-button svg { width: 16px; height: 16px; }
 .primary-button.large { min-height: 42px; padding: 0 18px; font-size: 12px; }
 
-.session-tabs { min-height: 42px; display: flex; align-items: end; gap: 3px; padding: 7px 10px 0; overflow-x: auto; border-bottom: 1px solid var(--border); background: rgba(5, 14, 26, .82); }
+.workspace-tabbar { min-width: 0; display: flex; align-items: stretch; border-bottom: 1px solid var(--border); background: rgba(5, 14, 26, .82); }
+.session-tabs { min-width: 0; min-height: 42px; flex: 1; display: flex; align-items: end; gap: 3px; padding: 7px 10px 0; overflow-x: auto; }
 .session-tab { height: 35px; max-width: 220px; display: flex; align-items: center; border: 1px solid transparent; border-bottom: 0; border-radius: 8px 8px 0 0; color: #7489a4; background: transparent; font-size: 11px; }
 .session-tab.active { color: #dbe8f8; border-color: var(--border); background: #07111f; }
+.session-tab[draggable="true"] { cursor: grab; }
 .tab-activate { min-width: 0; height: 100%; display: flex; align-items: center; gap: 8px; padding: 0 4px 0 11px; border: 0; color: inherit; background: transparent; cursor: pointer; font-size: inherit; }
 .tab-activate > span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tab-activate small { min-width: 16px; padding: 1px 4px; border-radius: 8px; color: #7694bc; background: rgba(69, 114, 178, .18); font-size: 8px; text-align: center; }
 .tab-close { width: 24px; height: 24px; display: grid; place-items: center; margin: 0 5px 0 3px; border: 0; border-radius: 5px; color: #60728a; background: transparent; cursor: pointer; }
 .tab-close:hover { color: #d9e5f5; background: rgba(104, 130, 166, .16); }
 .tab-close svg { width: 13px; }
+.recently-closed { flex: none; min-width: 94px; border: 0; border-left: 1px solid rgba(71, 111, 162, .16); color: #617792; background: rgba(7, 18, 33, .72); cursor: pointer; font-size: 9px; }
+.recently-closed:hover:not(:disabled) { color: #b8cbe3; background: rgba(25, 57, 99, .38); }
+.recently-closed:disabled { opacity: .35; cursor: default; }
 
 .workspace-content { position: relative; min-height: 0; overflow: hidden; background: #050b15; }
+.workspace-tab-surface { width: 100%; height: 100%; min-width: 0; min-height: 0; }
+.workspace-tab-surface[hidden] { display: none; }
+.inline-warning { position: absolute; z-index: 20; top: 10px; left: 50%; transform: translateX(-50%); padding: 7px 11px; border: 1px solid rgba(234, 179, 67, .35); border-radius: 7px; color: #d8bc80; background: rgba(63, 43, 14, .92); font-size: 9px; }
+.pane-split { width: 100%; height: 100%; min-width: 0; min-height: 0; display: flex; }
+.pane-split.horizontal { flex-direction: row; }
+.pane-split.vertical { flex-direction: column; }
+.split-child { min-width: 0; min-height: 0; flex-grow: 0; flex-shrink: 0; overflow: hidden; }
+.pane-divider { position: relative; z-index: 8; flex: none; border: 0; padding: 0; background: #14253b; }
+.pane-divider::after { content: ''; position: absolute; inset: -3px; }
+.horizontal > .pane-divider { width: 3px; cursor: col-resize; }
+.vertical > .pane-divider { height: 3px; cursor: row-resize; }
+.pane-divider:hover, .pane-divider:focus-visible { outline: 0; background: #397fe3; box-shadow: 0 0 10px rgba(57, 127, 227, .55); }
+.workspace-pane { width: 100%; height: 100%; min-width: 0; min-height: 0; display: grid; grid-template-rows: 28px minmax(0, 1fr); overflow: hidden; border: 1px solid transparent; background: #050b15; }
+.workspace-pane.active { border-color: rgba(65, 123, 211, .55); box-shadow: inset 0 0 0 1px rgba(56, 113, 199, .14); }
+.pane-header { min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 5px 0 9px; border-bottom: 1px solid rgba(59, 93, 137, .18); color: #617691; background: #07101d; font-size: 9px; }
+.workspace-pane.active > .pane-header { color: #9fb3cd; background: #091526; }
+.pane-header > span { min-width: 0; display: flex; align-items: center; gap: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pane-header > div { display: flex; align-items: center; }
+.pane-header button { min-width: 24px; height: 22px; display: grid; place-items: center; border: 0; border-radius: 4px; padding: 0 5px; color: #5d718a; background: transparent; cursor: pointer; font-size: 8px; }
+.pane-header button:hover { color: #d3e0f1; background: rgba(64, 104, 157, .22); }
+.pane-header svg { width: 12px; }
+.pane-content { min-width: 0; min-height: 0; display: flex; overflow: hidden; position: relative; }
+.pane-placeholder { width: 100%; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 24px; color: #677b95; text-align: center; }
+.pane-placeholder-icon { width: 40px; height: 40px; display: grid; place-items: center; margin-bottom: 12px; border: 1px solid rgba(72, 119, 184, .28); border-radius: 10px; color: #568ad1; background: rgba(21, 48, 84, .38); }
+.pane-placeholder-icon svg { width: 20px; }
+.pane-placeholder strong { color: #aabbd0; font-size: 11px; }
+.pane-placeholder p { max-width: 310px; margin: 7px 0 13px; font-size: 9px; line-height: 1.6; }
+.pane-placeholder button { min-height: 30px; border: 1px solid rgba(61, 122, 213, .5); border-radius: 6px; padding: 0 11px; color: #87b4f5; background: rgba(31, 78, 143, .26); cursor: pointer; font-size: 9px; }
+.pane-placeholder .error-code { margin-top: 4px; color: #b97c87; font: 8px Consolas, monospace; }
 .session-surface { width: 100%; height: 100%; min-width: 0; display: flex; }
 .session-surface[hidden] { display: none; }
 .empty-workspace { height: 100%; min-height: 420px; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 32px; text-align: center; }
@@ -173,6 +212,7 @@
 .terminal-disconnected strong { font-size: 10px; }
 .terminal-disconnected span { color: #d8919d; font-size: 9px; }
 .terminal-disconnected button { justify-self: end; margin-top: 5px; border: 1px solid rgba(251, 113, 133, .42); border-radius: 6px; padding: 5px 9px; color: #fecdd3; background: rgba(116, 31, 47, .42); cursor: pointer; font-size: 9px; }
+.terminal-disconnected > div { display: flex; justify-content: flex-end; gap: 5px; }
 .terminal-context-menu { position: fixed; z-index: 30; width: 126px; display: grid; gap: 2px; padding: 5px; border: 1px solid rgba(79, 132, 201, .4); border-radius: 8px; background: #09182a; box-shadow: 0 16px 40px rgba(0, 0, 0, .5); }
 .terminal-context-menu button { height: 30px; border: 0; border-radius: 5px; padding: 0 10px; color: #aebed2; background: transparent; text-align: left; cursor: pointer; font-size: 10px; }
 .terminal-context-menu button:hover { color: #e4edf9; background: rgba(67, 122, 205, .2); }

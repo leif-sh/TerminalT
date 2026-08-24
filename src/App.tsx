@@ -2,9 +2,10 @@ import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import './App.css'
 import { Icon } from './components/Icon'
-import { TerminalView } from './features/terminal/TerminalView'
-import { SftpPanel } from './features/sftp/SftpPanel'
 import { useSessionController } from './features/sessions/useSessionController'
+import { WorkspaceView } from './features/workspace/WorkspaceView'
+import { useWorkspaceController } from './features/workspace/useWorkspaceController'
+import { useWorkspaceShortcuts } from './features/workspace/useWorkspaceShortcuts'
 import { ConnectionDialog } from './features/connections/ConnectionDialog'
 import { TunnelsView } from './features/tunnels/TunnelsView'
 import { UpdateSettings, UpdateStartupCheck } from './features/updates/UpdateSettings'
@@ -20,6 +21,8 @@ import {
 import { t } from './lib/i18n'
 import type { TerminalSettings } from './domain/terminal/settings'
 import { normalizeTerminalSettings } from './domain/terminal/settings'
+import type { RestorableSessionRef } from './domain/workspace/types'
+import { leafNodes } from './domain/workspace/types'
 
 type View = 'connections' | 'tunnels' | 'settings'
 
@@ -37,15 +40,15 @@ function App() {
   const [settingsError, setSettingsError] = useState<string>()
   const {
     sessions,
-    activeSessionId,
     error,
     startSession,
     startSavedSession,
     reconnectSession,
     reconnectSavedSession,
     closeSession,
-    activateSession,
-  } = useSessionController()
+    cancelAutoReconnect,
+  } = useSessionController(terminalSettings)
+  const workspace = useWorkspaceController()
 
   const refreshAssets = async () => {
     try {
@@ -111,45 +114,61 @@ function App() {
     catch (cause) { setTerminalSettings(previous); setSettingsError(normalizeCommandError(cause).message) }
   }
 
-  const requestCloseSession = useCallback(async (sessionId: string) => {
-    const session = sessions.find((candidate) => candidate.id === sessionId)
-    if (!session) return
-    if (
-      terminalSettings.confirmCloseSession
-      && session.status === 'connected'
-      && !window.confirm(`关闭“${session.title}”？会话将断开。`)
-    ) return
-    await closeSession(sessionId)
-  }, [closeSession, sessions, terminalSettings.confirmCloseSession])
-
-  useEffect(() => {
-    const handleShortcut = (event: KeyboardEvent) => {
-      if (connectionDialogOpen || view !== 'connections') return
-      const target = event.target as HTMLElement | null
-      if (target?.matches('input, select, textarea') && !target.closest('.xterm')) return
-      if (!event.ctrlKey || event.altKey || event.metaKey) return
-      if (event.key.toLowerCase() === 'w' && activeSessionId) {
-        event.preventDefault()
-        void requestCloseSession(activeSessionId)
-        return
-      }
-      if (event.key === 'Tab' && sessions.length > 1) {
-        event.preventDefault()
-        const index = sessions.findIndex((session) => session.id === activeSessionId)
-        activateSession(sessions[(index + 1) % sessions.length].id)
-        return
-      }
-      const tabNumber = Number(event.key)
-      if (tabNumber >= 1 && tabNumber <= 9 && sessions[tabNumber - 1]) {
-        event.preventDefault()
-        activateSession(sessions[tabNumber - 1].id)
-      }
+  const requestClosePane = useCallback(async (tabId: string, paneId: string) => {
+    const sessionId = workspace.runtime.sessionsByPane[paneId]
+    if (sessionId) {
+      const session = sessions.find((candidate) => candidate.id === sessionId)
+      if (session && terminalSettings.confirmCloseSession && session.status === 'connected' && !window.confirm(`关闭“${session.title}”窗格？会话将断开。`)) return
+      await closeSession(sessionId)
     }
-    window.addEventListener('keydown', handleShortcut)
-    return () => window.removeEventListener('keydown', handleShortcut)
-  }, [activeSessionId, activateSession, connectionDialogOpen, requestCloseSession, sessions, view])
+    workspace.closePane(tabId, paneId)
+  }, [closeSession, sessions, terminalSettings.confirmCloseSession, workspace])
 
-  const activeSession = sessions.find((session) => session.id === activeSessionId)
+  const requestCloseTab = useCallback(async (tabId: string) => {
+    const tab = workspace.snapshot.tabs.find((candidate) => candidate.id === tabId)
+    if (!tab) return
+    const connected = leafNodes(tab.root)
+      .map((pane) => workspace.runtime.sessionsByPane[pane.id])
+      .map((sessionId) => sessions.find((session) => session.id === sessionId))
+      .filter((session) => session?.status === 'connected')
+    if (terminalSettings.confirmCloseSession && connected.length > 0 && !window.confirm(`关闭“${tab.title}”及其中 ${connected.length} 个活动会话？`)) return
+    const sessionIds = workspace.closeTab(tabId)
+    await Promise.all(sessionIds.map((sessionId) => closeSession(sessionId)))
+  }, [closeSession, sessions, terminalSettings.confirmCloseSession, workspace])
+
+  const splitWorkspace = useCallback((direction: 'horizontal' | 'vertical') => {
+    try {
+      workspace.splitActivePane(direction)
+      setQuickSource(undefined)
+      setDialogDraft({ ...initialConnectionDraft, timeoutSeconds: terminalSettings.connectionTimeoutSeconds })
+      setConnectionDialogOpen(true)
+    } catch (cause) {
+      window.alert(normalizeCommandError(cause).message)
+    }
+  }, [terminalSettings.connectionTimeoutSeconds, workspace])
+
+  useWorkspaceShortcuts({
+    enabled: view === 'connections',
+    dialogOpen: connectionDialogOpen,
+    tabCount: workspace.snapshot.tabs.length,
+    onCloseActivePane: () => { if (workspace.activeTab) void requestClosePane(workspace.activeTab.id, workspace.activeTab.activePaneId) },
+    onCycleTab: () => {
+      const index = workspace.snapshot.tabs.findIndex((tab) => tab.id === workspace.snapshot.activeTabId)
+      const next = workspace.snapshot.tabs[(index + 1) % workspace.snapshot.tabs.length]
+      if (next) workspace.activateTab(next.id)
+    },
+    onActivateTabNumber: (index) => { const tab = workspace.snapshot.tabs[index]; if (tab) workspace.activateTab(tab.id) },
+    onSplit: splitWorkspace,
+    onMovePane: (offset) => {
+      const tab = workspace.activeTab
+      if (!tab) return
+      const panes = leafNodes(tab.root)
+      const index = panes.findIndex((pane) => pane.id === tab.activePaneId)
+      const next = panes[(index + offset + panes.length) % panes.length]
+      if (next) workspace.activatePane(tab.id, next.id)
+    },
+  })
+
   const reconnectTarget = sessions.find((session) => session.id === reconnectSessionId)
   const closeConnectionDialog = () => {
     setConnectionDialogOpen(false)
@@ -160,6 +179,7 @@ function App() {
   const openReconnect = (sessionId: string) => {
     const session = sessions.find((candidate) => candidate.id === sessionId)
     if (!session || session.reconnecting) return
+    cancelAutoReconnect(sessionId)
     setQuickSource(undefined)
     setReconnectSessionId(sessionId)
     setDialogDraft(session.reconnectSource.draft)
@@ -240,16 +260,38 @@ function App() {
                 }
               }}
             />
-            <SessionWorkspace
+            <WorkspaceView
+              tabs={workspace.snapshot.tabs}
+              activeTabId={workspace.snapshot.activeTabId}
+              sessionsByPane={workspace.runtime.sessionsByPane}
               sessions={sessions}
-              activeSessionId={activeSessionId}
-              activeSessionTitle={activeSession?.title}
-              error={error}
-              onNewConnection={() => { setQuickSource(undefined); setDialogDraft({ ...initialConnectionDraft, timeoutSeconds: terminalSettings.connectionTimeoutSeconds }); setConnectionDialogOpen(true) }}
-              onActivateSession={activateSession}
+              assets={assets}
+              recentlyClosedCount={workspace.snapshot.recentlyClosed.length}
               settings={terminalSettings}
-              onCloseSession={requestCloseSession}
+              error={error ?? workspace.error}
+              warning={workspace.warning}
+              onNewConnection={() => { setQuickSource(undefined); setDialogDraft({ ...initialConnectionDraft, timeoutSeconds: terminalSettings.connectionTimeoutSeconds }); setConnectionDialogOpen(true) }}
+              onActivateTab={workspace.activateTab}
+              onActivatePane={workspace.activatePane}
+              onSplit={splitWorkspace}
+              onClosePane={(tabId, paneId) => { void requestClosePane(tabId, paneId) }}
+              onCloseTab={(tabId) => { void requestCloseTab(tabId) }}
+              onResizeSplit={workspace.resizeSplit}
+              onReorderTab={workspace.reorderTab}
+              onRestorePane={(tabId, paneId, reference) => {
+                const profile = assets?.connections.find((candidate) => candidate.id === reference.connectionId)
+                if (!profile) return
+                workspace.activatePane(tabId, paneId); setQuickSource(undefined); setDialogDraft(draftFromProfile(profile)); setConnectionDialogOpen(true)
+              }}
+              onDuplicateConnection={(reference) => {
+                const profile = assets?.connections.find((candidate) => candidate.id === reference.connectionId)
+                if (!profile) return
+                workspace.createTab(reference.title ?? profile.name, reference); setQuickSource(undefined); setDialogDraft(draftFromProfile(profile)); setConnectionDialogOpen(true)
+              }}
+              onRestoreRecentlyClosed={() => workspace.restoreRecentlyClosed()}
+              onApplyTemplate={workspace.applyPaneTemplate}
               onReconnectSession={openReconnect}
+              onCancelAutoReconnect={cancelAutoReconnect}
             />
           </>
         ) : view === 'tunnels' ? (
@@ -278,7 +320,8 @@ function App() {
           if (reconnectTarget) {
             await reconnectSession(reconnectTarget.id, operationId, request, approval)
           } else {
-            await startSession(operationId, request, approval, toReconnectDraft(request))
+            const session = await startSession(operationId, request, approval, toReconnectDraft(request))
+            workspace.attachSession(session)
             if (quickSource) await recordRecentTarget(quickSource)
           }
         }}
@@ -298,7 +341,7 @@ function App() {
           } else {
             const profile = assets?.connections.find((candidate) => candidate.id === connectionId)
             if (!profile) throw new Error('连接配置不存在，请刷新后重试')
-            await startSavedSession(
+            const session = await startSavedSession(
               operationId,
               connectionId,
               temporarySecret,
@@ -309,6 +352,16 @@ function App() {
                 seconds: terminalSettings.keepaliveSeconds,
               },
             )
+            const reference: RestorableSessionRef = {
+              connectionId,
+              title: profile.name,
+              reconnect: {
+                enabled: terminalSettings.autoReconnectEnabled,
+                maxAttempts: terminalSettings.autoReconnectMaxAttempts,
+                baseDelaySeconds: terminalSettings.autoReconnectBaseDelaySeconds,
+              },
+            }
+            workspace.attachSession(session, reference)
           }
           await refreshAssets()
         }}
@@ -408,156 +461,6 @@ function ConnectionsPanel({ assets, activeSessionTitles, error, onNewConnection,
   )
 }
 
-interface SessionWorkspaceProps {
-  sessions: ReturnType<typeof useSessionController>['sessions']
-  activeSessionId?: string
-  activeSessionTitle?: string
-  error?: string
-  onNewConnection: () => void
-  onActivateSession: (sessionId: string) => void
-  onCloseSession: (sessionId: string) => Promise<void>
-  onReconnectSession: (sessionId: string) => void
-  settings: TerminalSettings
-}
-
-function SessionWorkspace({
-  sessions,
-  activeSessionId,
-  activeSessionTitle,
-  error,
-  onNewConnection,
-  onActivateSession,
-  onCloseSession,
-  onReconnectSession,
-  settings,
-}: SessionWorkspaceProps) {
-  const [sftpSessions, setSftpSessions] = useState<Set<string>>(() => new Set())
-  const sftpOpen = activeSessionId ? sftpSessions.has(activeSessionId) : false
-
-  const toggleSftp = () => {
-    if (!activeSessionId) return
-    setSftpSessions((current) => {
-      const next = new Set(current)
-      if (next.has(activeSessionId)) next.delete(activeSessionId)
-      else next.add(activeSessionId)
-      return next
-    })
-  }
-
-  return (
-    <section className="workspace" aria-label={t('workspaceTitle')}>
-      <header className="workspace-toolbar">
-        <div>
-          <span className="workspace-context">{activeSessionTitle ?? t('workspaceTitle')}</span>
-          <span className="workspace-state">
-            <span className={`status-dot ${activeSessionId ? 'online' : ''}`} />
-            {activeSessionId ? t('terminalReady') : '等待会话'}
-          </span>
-        </div>
-        <div className="workspace-actions">
-          <button className={sftpOpen ? 'toolbar-button active' : 'toolbar-button'} type="button" disabled={!activeSessionId} onClick={toggleSftp}>
-            <Icon name="folder" />文件
-          </button>
-          <button className="primary-button" type="button" onClick={onNewConnection}>
-            <Icon name="plus" />
-            {t('newConnection')}
-          </button>
-        </div>
-      </header>
-
-      {sessions.length > 0 && (
-        <div className="session-tabs" role="tablist" aria-label="会话标签">
-          {sessions.map((session) => (
-            <div
-              key={session.id}
-              className={session.id === activeSessionId ? 'session-tab active' : 'session-tab'}
-              role="tab"
-              aria-selected={session.id === activeSessionId}
-            >
-              <button
-                className="tab-activate"
-                type="button"
-                onClick={() => onActivateSession(session.id)}
-              >
-                <span className={`status-dot ${session.status === 'connected' ? 'online' : ''}`} />
-                <span>{session.title}</span>
-              </button>
-              <button
-                className="tab-close"
-                type="button"
-                aria-label={t('closeSession')}
-                onClick={(event) => {
-                  event.stopPropagation()
-                  void onCloseSession(session.id)
-                }}
-              >
-                <Icon name="close" />
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
-
-      <div className="workspace-content">
-        {error && <div className="inline-error" role="alert">{error}</div>}
-        {sessions.length === 0 ? (
-          <EmptyWorkspace onNewConnection={onNewConnection} />
-        ) : (
-          sessions.map((session) => {
-            const active = session.id === activeSessionId
-            const panelOpen = sftpSessions.has(session.id)
-            return (
-              <div className="session-surface" hidden={!active} key={session.id}>
-                <TerminalView
-                  session={session}
-                  active={active}
-                  settings={settings}
-                  onReconnect={() => onReconnectSession(session.id)}
-                />
-                <SftpPanel
-                  session={session}
-                  visible={active && panelOpen}
-                  onClose={() => setSftpSessions((current) => {
-                    const next = new Set(current); next.delete(session.id); return next
-                  })}
-                  defaultDownloadDirectory={settings.defaultDownloadDirectory}
-                />
-              </div>
-            )
-          })
-        )}
-      </div>
-
-      <footer className="workspace-footer">
-        <span><Icon name="shield" />本地优先 · 凭据由 Windows 安全存储</span>
-        <span>IPC v1</span>
-      </footer>
-    </section>
-  )
-}
-
-function EmptyWorkspace({
-  onNewConnection,
-}: Pick<SessionWorkspaceProps, 'onNewConnection'>) {
-  return (
-    <div className="empty-workspace">
-      <div className="terminal-orbit" aria-hidden="true">
-        <span className="orbit orbit-one" />
-        <span className="orbit orbit-two" />
-        <span className="terminal-core"><Icon name="terminal" /></span>
-      </div>
-      <span className="eyebrow">TERMINAL WORKSPACE</span>
-      <h2>{t('workspaceTitle')}</h2>
-      <p>{t('workspaceDescription')}</p>
-      <button className="primary-button large" type="button" onClick={onNewConnection}>
-        <Icon name="terminal" />
-        {t('newConnection')}
-      </button>
-      <span className="empty-footnote">秘密仅在明确授权时保存到 Windows 凭据库。</span>
-    </div>
-  )
-}
-
 function SettingsView({ currentVersion, settings, assets, error, onChange, onAssetsChanged }: { currentVersion: string; settings: TerminalSettings; assets?: ConnectionAssetSnapshot; error?: string; onChange: (settings: TerminalSettings) => void; onAssetsChanged: () => Promise<void> }) {
   const [section, setSection] = useState<'general' | 'terminal' | 'security' | 'updates' | 'logs'>('terminal')
   const [hostKeys, setHostKeys] = useState<Awaited<ReturnType<typeof listHostKeys>>>([])
@@ -613,6 +516,9 @@ function SettingsView({ currentVersion, settings, assets, error, onChange, onAss
           <SettingControl label="连接超时" hint="5～60 秒，新会话生效"><input type="number" min="5" max="60" value={settings.connectionTimeoutSeconds} onChange={(event) => update('connectionTimeoutSeconds', Number(event.target.value))} /></SettingControl>
           <SettingControl label="SSH Keepalive" hint="新会话和手动重连时生效"><input type="checkbox" checked={settings.keepaliveEnabled} onChange={(event) => update('keepaliveEnabled', event.target.checked)} /></SettingControl>
           <SettingControl label="Keepalive 间隔" hint="5～300 秒"><input type="number" min="5" max="300" disabled={!settings.keepaliveEnabled} value={settings.keepaliveSeconds} onChange={(event) => update('keepaliveSeconds', Number(event.target.value))} /></SettingControl>
+          <SettingControl label="自动重连" hint="仅对已保存连接的可重试意外断线生效，默认关闭"><input type="checkbox" checked={settings.autoReconnectEnabled} onChange={(event) => update('autoReconnectEnabled', event.target.checked)} /></SettingControl>
+          <SettingControl label="最大重连次数" hint="1～10 次，达到上限后转为手动处理"><input type="number" min="1" max="10" disabled={!settings.autoReconnectEnabled} value={settings.autoReconnectMaxAttempts} onChange={(event) => update('autoReconnectMaxAttempts', Number(event.target.value))} /></SettingControl>
+          <SettingControl label="重连基础退避" hint="1～30 秒，按 1×、2×、4× 指数增长"><input type="number" min="1" max="30" disabled={!settings.autoReconnectEnabled} value={settings.autoReconnectBaseDelaySeconds} onChange={(event) => update('autoReconnectBaseDelaySeconds', Number(event.target.value))} /></SettingControl>
           <SettingControl label="默认下载目录" hint="目录必须存在并可写"><div className="path-setting"><input readOnly value={settings.defaultDownloadDirectory} /><button type="button" onClick={async () => { const path = await open({ directory: true, multiple: false, defaultPath: settings.defaultDownloadDirectory }); if (path) update('defaultDownloadDirectory', path) }}>选择</button></div></SettingControl>
         </div></>}
         {section === 'security' && <><header><span className="eyebrow">SECURITY & DATA</span><h2>历史、主机指纹与数据迁移</h2><p>导出不包含密码、口令、私钥内容或凭据引用。</p></header><div className="settings-card settings-actions-card">
