@@ -24,6 +24,7 @@ import type {
 } from '../domain/connection/types'
 import type { TerminalSettings } from '../domain/terminal/settings'
 import type { WorkspaceSnapshot } from '../domain/workspace/types'
+import type { QuickCommandSnapshot, RemoteTextFile, ServerMetricsSnapshot } from '../domain/operations/types'
 import type { RemoteDirectoryListing, TransferConflictPolicy, TransferDirection, TransferProgressPayload, TransferTask } from '../domain/sftp/types'
 import type { SaveTunnelRequest, TunnelProfile, TunnelRuntimeState, TunnelStatusPayload } from '../domain/tunnel/types'
 
@@ -123,6 +124,29 @@ export async function loadWorkspace(): Promise<WorkspaceLoadResult> {
 export async function saveWorkspace(snapshot: WorkspaceSnapshot): Promise<void> {
   if (!isTauriRuntime()) { localStorage.setItem('terminalt-workspace-v1', JSON.stringify(snapshot)); return }
   await invoke('save_workspace', { snapshot })
+}
+
+export async function loadQuickCommands(): Promise<QuickCommandSnapshot> {
+  if (!isTauriRuntime()) return JSON.parse(localStorage.getItem('terminalt-quick-commands-v1') ?? '{"schemaVersion":1,"groups":[{"id":"default","name":"常用命令"}],"commands":[]}') as QuickCommandSnapshot
+  return invoke<QuickCommandSnapshot>('load_quick_commands')
+}
+
+export async function saveQuickCommands(snapshot: QuickCommandSnapshot): Promise<QuickCommandSnapshot> {
+  if (!isTauriRuntime()) { localStorage.setItem('terminalt-quick-commands-v1', JSON.stringify(snapshot)); return snapshot }
+  return invoke<QuickCommandSnapshot>('save_quick_commands', { snapshot })
+}
+
+export async function collectServerMetrics(sessionId: string): Promise<ServerMetricsSnapshot> {
+  if (!isTauriRuntime()) return { sessionId, capturedAt: new Date().toISOString(), uptimeSeconds: 86423, load: [0.18, 0.24, 0.21], memory: { total: 8_589_934_592, used: 3_221_225_472, available: 5_368_709_120 } }
+  return invoke<ServerMetricsSnapshot>('collect_server_metrics', { sessionId })
+}
+export async function readRemoteText(sessionId: string, path: string): Promise<RemoteTextFile> {
+  if (!isTauriRuntime()) return { path, content: '# TerminalT remote editor\n\nUTF-8 preview file.\n', size: 48, modifiedAt: new Date().toISOString(), permissionMode: 0o644, version: 'preview-v1' }
+  return invoke<RemoteTextFile>('read_remote_text', { sessionId, path })
+}
+export async function saveRemoteText(sessionId: string, file: Pick<RemoteTextFile, 'path' | 'content' | 'version'>, overwrite = false): Promise<RemoteTextFile> {
+  if (!isTauriRuntime()) return { ...file, size: new TextEncoder().encode(file.content).length, modifiedAt: new Date().toISOString(), permissionMode: 0o644, version: crypto.randomUUID() }
+  return invoke<RemoteTextFile>('save_remote_text', { sessionId, path: file.path, content: file.content, expectedVersion: file.version, overwrite })
 }
 
 export async function listConnectionAssets(): Promise<ConnectionAssetSnapshot> {

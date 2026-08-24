@@ -7,6 +7,7 @@ mod error;
 mod known_hosts;
 mod models;
 mod network;
+mod quick_commands;
 mod session;
 mod settings;
 mod ssh_client;
@@ -73,6 +74,21 @@ fn save_workspace(
     snapshot: workspace::WorkspaceSnapshot,
 ) -> Result<(), AppError> {
     store.save(&snapshot)
+}
+
+#[tauri::command]
+fn load_quick_commands(
+    store: State<'_, quick_commands::QuickCommandStore>,
+) -> Result<quick_commands::QuickCommandSnapshot, AppError> {
+    store.load()
+}
+
+#[tauri::command]
+fn save_quick_commands(
+    store: State<'_, quick_commands::QuickCommandStore>,
+    snapshot: quick_commands::QuickCommandSnapshot,
+) -> Result<quick_commands::QuickCommandSnapshot, AppError> {
+    store.save(snapshot)
 }
 
 #[tauri::command]
@@ -552,6 +568,37 @@ async fn change_remote_permissions(
     registry
         .change_remote_permissions(&session_id, paths, mode, recursive)
         .await
+}
+
+#[tauri::command]
+async fn read_remote_text(
+    registry: State<'_, SessionRegistry>,
+    session_id: String,
+    path: String,
+) -> Result<models::RemoteTextFile, AppError> {
+    registry.read_remote_text(&session_id, path).await
+}
+
+#[tauri::command]
+async fn save_remote_text(
+    registry: State<'_, SessionRegistry>,
+    session_id: String,
+    path: String,
+    content: String,
+    expected_version: String,
+    overwrite: bool,
+) -> Result<models::RemoteTextFile, AppError> {
+    registry
+        .save_remote_text(&session_id, path, content, expected_version, overwrite)
+        .await
+}
+
+#[tauri::command]
+async fn collect_server_metrics(
+    registry: State<'_, SessionRegistry>,
+    session_id: String,
+) -> Result<models::ServerMetricsSnapshot, AppError> {
+    registry.collect_metrics(&session_id).await
 }
 
 #[tauri::command]
@@ -1198,6 +1245,9 @@ pub fn run() {
             app.manage(workspace::WorkspaceStore::new(
                 data_dir.join("workspace.json"),
             ));
+            app.manage(quick_commands::QuickCommandStore::new(
+                data_dir.join("quick-commands.json"),
+            ));
             app.manage(transfer_registry::TransferRegistry::new(
                 data_dir.join("transfers.json"),
             ));
@@ -1253,6 +1303,8 @@ pub fn run() {
             save_window_state,
             load_workspace,
             save_workspace,
+            load_quick_commands,
+            save_quick_commands,
             diagnostics_path,
             clear_diagnostics,
             export_diagnostics,
@@ -1287,6 +1339,9 @@ pub fn run() {
             rename_remote_entry,
             delete_remote_entries,
             change_remote_permissions,
+            read_remote_text,
+            save_remote_text,
+            collect_server_metrics,
             start_transfer,
             cancel_transfer,
             list_transfer_tasks,

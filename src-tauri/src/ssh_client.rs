@@ -10,6 +10,7 @@ use russh::{
     ChannelMsg, ChannelOpenFailure, Disconnect,
 };
 use russh_sftp::{client::SftpSession, protocol::FileType};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -25,8 +26,9 @@ use crate::{
     models::{
         AgentIdentityInfo, AuthType, AuthenticationPromptField, AuthenticationPromptPayload,
         ConnectionProgressPayload, ConnectionRequest, ConnectionTestResult, HostKeyApproval,
-        HostKeyInspection, JumpHostRequest, RemoteDirectoryEntry, RemoteDirectoryListing,
-        RemoteEntryKind, SessionOutputPayload, SessionState, SessionStatus, SessionStatusPayload,
+        HostKeyInspection, JumpHostRequest, MetricMemory, RemoteDirectoryEntry,
+        RemoteDirectoryListing, RemoteEntryKind, RemoteTextFile, ServerMetricsSnapshot,
+        SessionOutputPayload, SessionState, SessionStatus, SessionStatusPayload,
         TransferConflictPolicy, TransferDirection, TransferProgressPayload, TransferStatus,
         TransferTask,
     },
@@ -1118,6 +1120,9 @@ async fn run_session(
                 Some(SessionCommand::ChangeRemotePermissions { paths, mode, recursive, response }) => {
                     enqueue_sftp_request(&sftp_commands, SftpRequest::ChangePermissions { paths, mode, recursive, response });
                 }
+                Some(SessionCommand::ReadRemoteText { path, response }) => enqueue_sftp_request(&sftp_commands, SftpRequest::ReadText { path, response }),
+                Some(SessionCommand::SaveRemoteText { path, content, expected_version, overwrite, response }) => enqueue_sftp_request(&sftp_commands, SftpRequest::SaveText { path, content, expected_version, overwrite, response }),
+                Some(SessionCommand::CollectMetrics { response }) => enqueue_sftp_request(&sftp_commands, SftpRequest::CollectMetrics { session_id: session_id.clone(), response }),
                 Some(SessionCommand::StartTransfer { direction, sources, target_directory, conflict_policy, response }) => {
                     let task = new_transfer_task(&session_id, direction, sources, target_directory, conflict_policy);
                     let (cancel, cancellation) = oneshot::channel();
@@ -1247,6 +1252,21 @@ enum SftpRequest {
         recursive: bool,
         response: tokio::sync::oneshot::Sender<Result<(), AppError>>,
     },
+    ReadText {
+        path: String,
+        response: oneshot::Sender<Result<RemoteTextFile, AppError>>,
+    },
+    SaveText {
+        path: String,
+        content: String,
+        expected_version: String,
+        overwrite: bool,
+        response: oneshot::Sender<Result<RemoteTextFile, AppError>>,
+    },
+    CollectMetrics {
+        session_id: String,
+        response: oneshot::Sender<Result<ServerMetricsSnapshot, AppError>>,
+    },
 }
 
 fn enqueue_sftp_request(sender: &mpsc::Sender<SftpRequest>, request: SftpRequest) {
@@ -1266,6 +1286,12 @@ fn enqueue_sftp_request(sender: &mpsc::Sender<SftpRequest>, request: SftpRequest
             | SftpRequest::Rename { response, .. }
             | SftpRequest::Delete { response, .. }
             | SftpRequest::ChangePermissions { response, .. } => {
+                let _ = response.send(Err(failure()));
+            }
+            SftpRequest::ReadText { response, .. } | SftpRequest::SaveText { response, .. } => {
+                let _ = response.send(Err(failure()));
+            }
+            SftpRequest::CollectMetrics { response, .. } => {
                 let _ = response.send(Err(failure()));
             }
         }
@@ -1321,6 +1347,34 @@ async fn run_sftp_worker(
                     change_remote_permissions(&handle, &mut sftp, paths, mode, recursive).await,
                 );
             }
+            SftpRequest::ReadText { path, response } => {
+                let _ = response.send(read_remote_text(&handle, &mut sftp, path).await);
+            }
+            SftpRequest::SaveText {
+                path,
+                content,
+                expected_version,
+                overwrite,
+                response,
+            } => {
+                let _ = response.send(
+                    save_remote_text(
+                        &handle,
+                        &mut sftp,
+                        path,
+                        content,
+                        expected_version,
+                        overwrite,
+                    )
+                    .await,
+                );
+            }
+            SftpRequest::CollectMetrics {
+                session_id,
+                response,
+            } => {
+                let _ = response.send(collect_server_metrics(&handle, session_id).await);
+            }
         }
     }
     if let Some(session) = sftp {
@@ -1348,6 +1402,258 @@ async fn ensure_sftp_session<'a>(
         *sftp = Some(session);
     }
     Ok(sftp.as_ref().expect("SFTP session initialized above"))
+}
+
+const MAX_REMOTE_EDIT_BYTES: u64 = 1024 * 1024;
+
+async fn read_remote_text(
+    handle: &client::Handle<VerifiedHandler>,
+    sftp: &mut Option<SftpSession>,
+    path: String,
+) -> Result<RemoteTextFile, AppError> {
+    validate_remote_text_path(&path)?;
+    let session = ensure_sftp_session(handle, sftp).await?;
+    let metadata = session
+        .metadata(path.clone())
+        .await
+        .map_err(map_sftp_error)?;
+    let size = metadata.size.unwrap_or(0);
+    if size > MAX_REMOTE_EDIT_BYTES {
+        return Err(AppError::operations(
+            "REMOTE-EDIT-FILE-TOO-LARGE",
+            "远端文件超过 1 MiB 编辑上限",
+            format!("size={size}"),
+            false,
+        ));
+    }
+    let mut file = session.open(path.clone()).await.map_err(map_sftp_error)?;
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.read_to_end(&mut bytes).await.map_err(|error| {
+        AppError::operations(
+            "REMOTE-EDIT-SAVE-FAILED",
+            "无法读取远端文本",
+            error.to_string(),
+            true,
+        )
+    })?;
+    if bytes.contains(&0) {
+        return Err(AppError::operations(
+            "REMOTE-EDIT-NOT-TEXT",
+            "远端文件不是可编辑文本",
+            "NUL byte detected",
+            false,
+        ));
+    }
+    let content = String::from_utf8(bytes).map_err(|_| {
+        AppError::operations(
+            "REMOTE-EDIT-NOT-TEXT",
+            "远端文件不是 UTF-8 文本",
+            "invalid UTF-8",
+            false,
+        )
+    })?;
+    Ok(remote_text_model(path, content, &metadata))
+}
+
+async fn save_remote_text(
+    handle: &client::Handle<VerifiedHandler>,
+    sftp: &mut Option<SftpSession>,
+    path: String,
+    content: String,
+    expected_version: String,
+    overwrite: bool,
+) -> Result<RemoteTextFile, AppError> {
+    validate_remote_text_path(&path)?;
+    if content.len() as u64 > MAX_REMOTE_EDIT_BYTES || content.contains('\0') {
+        return Err(AppError::operations(
+            "REMOTE-EDIT-FILE-TOO-LARGE",
+            "编辑内容超过限制或包含 NUL",
+            "content limit",
+            false,
+        ));
+    }
+    let current = read_remote_text(handle, sftp, path.clone()).await?;
+    if !overwrite && current.version != expected_version {
+        return Err(AppError::operations(
+            "REMOTE-EDIT-CONFLICT",
+            "远端文件已被其他程序修改",
+            "version token changed",
+            false,
+        ));
+    }
+    let session = ensure_sftp_session(handle, sftp).await?;
+    let temporary = format!("{path}.terminalt-edit-{}", uuid::Uuid::new_v4());
+    let mut file = session
+        .create(temporary.clone())
+        .await
+        .map_err(map_sftp_error)?;
+    if let Err(error) = file.write_all(content.as_bytes()).await {
+        let _ = session.remove_file(temporary).await;
+        return Err(AppError::operations(
+            "REMOTE-EDIT-SAVE-FAILED",
+            "无法写入远端临时文件",
+            error.to_string(),
+            true,
+        ));
+    }
+    let _ = file.shutdown().await;
+    if let Some(mode) = current.permission_mode {
+        let _ = session
+            .set_metadata(
+                temporary.clone(),
+                russh_sftp::protocol::FileAttributes {
+                    permissions: Some(mode),
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+    if let Err(error) = replace_remote_file(
+        session,
+        &temporary,
+        &path,
+        &uuid::Uuid::new_v4().to_string(),
+        true,
+    )
+    .await
+    {
+        let _ = session.remove_file(temporary).await;
+        return Err(AppError::operations(
+            "REMOTE-EDIT-SAVE-FAILED",
+            "远端文件原子替换失败",
+            error.message,
+            true,
+        ));
+    }
+    read_remote_text(handle, sftp, path).await
+}
+
+fn remote_text_model(
+    path: String,
+    content: String,
+    metadata: &russh_sftp::protocol::FileAttributes,
+) -> RemoteTextFile {
+    let version = format!("{:x}", Sha256::digest(content.as_bytes()));
+    RemoteTextFile {
+        path,
+        size: content.len() as u64,
+        content,
+        modified_at: metadata
+            .modified()
+            .ok()
+            .map(|value| chrono::DateTime::<chrono::Utc>::from(value).to_rfc3339()),
+        permission_mode: metadata.permissions.map(|mode| mode & 0o7777),
+        version,
+    }
+}
+fn validate_remote_text_path(path: &str) -> Result<(), AppError> {
+    if !path.starts_with('/') || path.len() > 4096 || path.contains('\0') {
+        Err(AppError::operations(
+            "REMOTE-EDIT-SAVE-FAILED",
+            "远端编辑路径无效",
+            "path must be absolute",
+            false,
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+async fn collect_server_metrics(
+    handle: &client::Handle<VerifiedHandler>,
+    session_id: String,
+) -> Result<ServerMetricsSnapshot, AppError> {
+    const COMMAND: &str = "LC_ALL=C sh -c 'printf \"uptime=\"; cut -d\" \" -f1 /proc/uptime; printf \"load=\"; cat /proc/loadavg; awk '\"'\"'/MemTotal/{t=$2}/MemAvailable/{a=$2}END{printf \"memory=%d,%d\\n\",t*1024,a*1024}'\"'\"' /proc/meminfo'";
+    let output = tokio::time::timeout(Duration::from_secs(4), async {
+        let mut channel = handle
+            .channel_open_session()
+            .await
+            .map_err(map_russh_error)?;
+        channel.exec(true, COMMAND).await.map_err(map_russh_error)?;
+        let mut bytes = Vec::new();
+        while let Some(message) = channel.wait().await {
+            match message {
+                ChannelMsg::Data { data } => {
+                    if bytes.len() + data.len() > 64 * 1024 {
+                        return Err(AppError::operations(
+                            "MONITOR-COLLECTION-FAILED",
+                            "监控输出超过安全上限",
+                            "output limit",
+                            true,
+                        ));
+                    }
+                    bytes.extend_from_slice(&data);
+                }
+                ChannelMsg::Eof | ChannelMsg::Close | ChannelMsg::ExitStatus { .. } => break,
+                _ => {}
+            }
+        }
+        String::from_utf8(bytes).map_err(|_| {
+            AppError::operations(
+                "MONITOR-COLLECTION-FAILED",
+                "监控输出不是 UTF-8",
+                "invalid UTF-8",
+                true,
+            )
+        })
+    })
+    .await
+    .map_err(|_| {
+        AppError::operations(
+            "MONITOR-COLLECTION-FAILED",
+            "监控采集超时",
+            "four second timeout",
+            true,
+        )
+    })??;
+    parse_metrics(session_id, &output)
+}
+
+fn parse_metrics(session_id: String, output: &str) -> Result<ServerMetricsSnapshot, AppError> {
+    let mut uptime = None;
+    let mut load = None;
+    let mut memory = None;
+    for line in output.lines() {
+        if let Some(value) = line.strip_prefix("uptime=") {
+            uptime = value.trim().parse::<f64>().ok().map(|value| value as u64);
+        } else if let Some(value) = line.strip_prefix("load=") {
+            let values = value
+                .split_whitespace()
+                .take(3)
+                .filter_map(|item| item.parse().ok())
+                .collect::<Vec<f64>>();
+            if values.len() == 3 {
+                load = Some([values[0], values[1], values[2]]);
+            }
+        } else if let Some(value) = line.strip_prefix("memory=") {
+            let values = value
+                .split(',')
+                .filter_map(|item| item.parse().ok())
+                .collect::<Vec<u64>>();
+            if values.len() == 2 {
+                memory = Some(MetricMemory {
+                    total: values[0],
+                    used: values[0].saturating_sub(values[1]),
+                    available: values[1],
+                });
+            }
+        }
+    }
+    if uptime.is_none() && load.is_none() && memory.is_none() {
+        return Err(AppError::operations(
+            "MONITOR-UNSUPPORTED",
+            "远端系统不支持 /proc 监控",
+            "no supported metrics",
+            false,
+        ));
+    }
+    Ok(ServerMetricsSnapshot {
+        session_id,
+        captured_at: chrono::Utc::now().to_rfc3339(),
+        uptime_seconds: uptime,
+        load,
+        memory,
+    })
 }
 
 async fn browse_remote_directory(
@@ -2572,6 +2878,28 @@ fn map_sftp_ssh_error(error: russh::Error) -> AppError {
 
 fn map_sftp_error(error: russh_sftp::client::error::Error) -> AppError {
     AppError::sftp("SFTP-BROWSE-FAILED", "无法读取远端目录", error.to_string())
+}
+
+#[cfg(test)]
+mod operations_productivity_tests {
+    use super::{parse_metrics, validate_remote_text_path};
+    #[test]
+    fn parses_partial_linux_metrics_without_failing_the_session() {
+        let value = parse_metrics(
+            "session".into(),
+            "uptime=123.5\nload=0.10 0.20 0.30 1/2\nmemory=1000,400\n",
+        )
+        .unwrap();
+        assert_eq!(value.uptime_seconds, Some(123));
+        assert_eq!(value.load, Some([0.1, 0.2, 0.3]));
+        assert_eq!(value.memory.unwrap().used, 600);
+    }
+    #[test]
+    fn remote_editor_requires_bounded_absolute_paths() {
+        assert!(validate_remote_text_path("/etc/hosts").is_ok());
+        assert!(validate_remote_text_path("relative").is_err());
+        assert!(validate_remote_text_path("/bad\0path").is_err());
+    }
 }
 
 #[cfg(test)]

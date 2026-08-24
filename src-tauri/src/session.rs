@@ -5,8 +5,8 @@ use tokio::time::{self, Duration};
 
 use crate::error::AppError;
 use crate::models::{
-    RemoteDirectoryListing, TransferConflictPolicy, TransferDirection, TransferTask, TunnelProfile,
-    TunnelRuntimeState,
+    RemoteDirectoryListing, RemoteTextFile, ServerMetricsSnapshot, TransferConflictPolicy,
+    TransferDirection, TransferTask, TunnelProfile, TunnelRuntimeState,
 };
 
 #[derive(Debug)]
@@ -41,6 +41,20 @@ pub enum SessionCommand {
         mode: u32,
         recursive: bool,
         response: oneshot::Sender<Result<(), AppError>>,
+    },
+    ReadRemoteText {
+        path: String,
+        response: oneshot::Sender<Result<RemoteTextFile, AppError>>,
+    },
+    SaveRemoteText {
+        path: String,
+        content: String,
+        expected_version: String,
+        overwrite: bool,
+        response: oneshot::Sender<Result<RemoteTextFile, AppError>>,
+    },
+    CollectMetrics {
+        response: oneshot::Sender<Result<ServerMetricsSnapshot, AppError>>,
     },
     StartTransfer {
         direction: TransferDirection,
@@ -270,6 +284,60 @@ impl SessionRegistry {
                 recursive,
                 response,
             })
+            .await
+            .map_err(|error| AppError::session_command_failed(error.to_string()))?;
+        receiver
+            .await
+            .map_err(|error| AppError::session_command_failed(error.to_string()))?
+    }
+
+    pub async fn read_remote_text(
+        &self,
+        session_id: &str,
+        path: String,
+    ) -> Result<RemoteTextFile, AppError> {
+        let commands = self.ssh_commands(session_id)?;
+        let (response, receiver) = oneshot::channel();
+        commands
+            .send(SessionCommand::ReadRemoteText { path, response })
+            .await
+            .map_err(|error| AppError::session_command_failed(error.to_string()))?;
+        receiver
+            .await
+            .map_err(|error| AppError::session_command_failed(error.to_string()))?
+    }
+    pub async fn save_remote_text(
+        &self,
+        session_id: &str,
+        path: String,
+        content: String,
+        expected_version: String,
+        overwrite: bool,
+    ) -> Result<RemoteTextFile, AppError> {
+        let commands = self.ssh_commands(session_id)?;
+        let (response, receiver) = oneshot::channel();
+        commands
+            .send(SessionCommand::SaveRemoteText {
+                path,
+                content,
+                expected_version,
+                overwrite,
+                response,
+            })
+            .await
+            .map_err(|error| AppError::session_command_failed(error.to_string()))?;
+        receiver
+            .await
+            .map_err(|error| AppError::session_command_failed(error.to_string()))?
+    }
+    pub async fn collect_metrics(
+        &self,
+        session_id: &str,
+    ) -> Result<ServerMetricsSnapshot, AppError> {
+        let commands = self.ssh_commands(session_id)?;
+        let (response, receiver) = oneshot::channel();
+        commands
+            .send(SessionCommand::CollectMetrics { response })
             .await
             .map_err(|error| AppError::session_command_failed(error.to_string()))?;
         receiver

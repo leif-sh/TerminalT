@@ -4,7 +4,8 @@ import { Icon } from '../../components/Icon'
 import { ErrorDetails } from '../../components/ErrorDetails'
 import type { RemoteDirectoryEntry, RemoteDirectoryListing, TransferConflictPolicy, TransferTask } from '../../domain/sftp/types'
 import type { SessionState } from '../../domain/session/types'
-import { cancelTransfer, changeRemotePermissions, clearCompletedTransfers, createRemoteDirectory, deleteRemoteEntries, listenToTransferProgress, listRemoteDirectory, listTransferTasks, normalizeCommandError, renameRemoteEntry, startTransfer, type AppCommandError } from '../../lib/ipc'
+import { cancelTransfer, changeRemotePermissions, clearCompletedTransfers, createRemoteDirectory, deleteRemoteEntries, listenToTransferProgress, listRemoteDirectory, listTransferTasks, normalizeCommandError, readRemoteText, renameRemoteEntry, saveRemoteText, startTransfer, type AppCommandError } from '../../lib/ipc'
+import type { RemoteTextFile } from '../../domain/operations/types'
 
 interface SftpPanelProps {
   session: SessionState
@@ -42,6 +43,7 @@ export function SftpPanel({ session, visible, onClose, defaultDownloadDirectory 
   const [mutating, setMutating] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [tasks, setTasks] = useState<TransferTask[]>([])
+  const [editor, setEditor] = useState<RemoteTextFile>()
   const panelRef = useRef<HTMLElement>(null)
 
   const selected = useMemo(
@@ -213,6 +215,7 @@ export function SftpPanel({ session, visible, onClose, defaultDownloadDirectory 
       setError(normalizeCommandError(cause))
     }
   }
+  const editSelected = async () => { if (selected.length !== 1 || selected[0].kind !== 'file') return; try { setEditor(await readRemoteText(session.id, selected[0].path)) } catch (cause) { setError(normalizeCommandError(cause)) } }
 
   return (
     <aside ref={panelRef} className="sftp-panel" hidden={!visible} aria-label={`${session.title} 文件浏览器`} onDragOver={(event) => { event.preventDefault(); setDragging(true) }} onDragLeave={() => setDragging(false)} onDrop={dropFiles}>
@@ -231,6 +234,7 @@ export function SftpPanel({ session, visible, onClose, defaultDownloadDirectory 
         <button type="button" disabled={selected.length === 0 || loading} onClick={() => void download()}>下载到</button>
         <button type="button" disabled={!listing || loading} onClick={() => openDialog('create')}>新建</button>
         <button type="button" disabled={selected.length !== 1 || loading} onClick={() => openDialog('rename')}>重命名</button>
+        <button type="button" disabled={selected.length !== 1 || selected[0]?.kind !== 'file' || loading} onClick={() => void editSelected()}>编辑文本</button>
         <button type="button" disabled={selected.length === 0 || loading} onClick={() => openDialog('permissions')}>权限</button>
         <button className="danger" type="button" disabled={selected.length === 0 || loading} onClick={() => openDialog('delete')}>删除</button>
       </div>
@@ -299,8 +303,16 @@ export function SftpPanel({ session, visible, onClose, defaultDownloadDirectory 
           </form>
         </div>
       )}
+      {editor && <RemoteTextEditor sessionId={session.id} file={editor} onChange={setEditor} onClose={() => setEditor(undefined)} onError={(cause) => setError(normalizeCommandError(cause))} />}
     </aside>
   )
+}
+
+function RemoteTextEditor({ sessionId, file, onChange, onClose, onError }: { sessionId: string; file: RemoteTextFile; onChange: (file: RemoteTextFile) => void; onClose: () => void; onError: (cause: unknown) => void }) {
+  const [content, setContent] = useState(file.content); const [saving, setSaving] = useState(false); const dirty = content !== file.content
+  const save = async (overwrite = false) => { setSaving(true); try { const saved = await saveRemoteText(sessionId, { ...file, content }, overwrite); onChange(saved); setContent(saved.content) } catch (cause) { const error = normalizeCommandError(cause); if (error.code === 'REMOTE-EDIT-CONFLICT' && window.confirm('远端文件已变化。确认覆盖远端版本？')) { await save(true); return } onError(cause) } finally { setSaving(false) } }
+  const close = () => { if (!dirty || window.confirm('放弃未保存的远程编辑内容？')) onClose() }
+  return <div className="remote-editor-backdrop"><section className="remote-editor" role="dialog" aria-modal="true"><header><div><span className="eyebrow">REMOTE UTF-8 EDITOR</span><strong>{file.path}</strong><small>{file.size} B · {file.permissionMode?.toString(8) ?? '---'} · {file.modifiedAt ? new Date(file.modifiedAt).toLocaleString() : '—'}</small></div><button onClick={close}>×</button></header><textarea value={content} onChange={(event) => setContent(event.target.value)} spellCheck={false} /><footer><span>{dirty ? '● 未保存' : '已保存'} · UTF-8 · 最大 1 MiB</span><button onClick={close}>关闭</button><button disabled={!dirty || saving} onClick={() => void save()}>{saving ? '保存中…' : '原子保存'}</button></footer></section></div>
 }
 
 function PermissionEditor({ mode, onChange }: { mode: number; onChange: (mode: number) => void }) {

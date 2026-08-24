@@ -6,6 +6,7 @@ import type { TerminalSettings } from '../../domain/terminal/settings'
 import type { ManagedSession } from '../sessions/useSessionController'
 import { SftpPanel } from '../sftp/SftpPanel'
 import { TerminalView } from '../terminal/TerminalView'
+import { OperationsPanel } from '../operations/OperationsPanel'
 
 interface WorkspaceViewProps {
   tabs: WorkspaceTab[]
@@ -36,6 +37,7 @@ interface WorkspaceViewProps {
 export function WorkspaceView(props: WorkspaceViewProps) {
   const [sftpPanes, setSftpPanes] = useState<Set<string>>(() => new Set())
   const [draggedTabId, setDraggedTabId] = useState<string>()
+  const [operationsOpen, setOperationsOpen] = useState(false)
   const activeTab = props.tabs.find((tab) => tab.id === props.activeTabId) ?? props.tabs[0]
   const activeSessionId = activeTab ? props.sessionsByPane[activeTab.activePaneId] : undefined
   const activeSession = props.sessions.find((session) => session.id === activeSessionId)
@@ -66,6 +68,7 @@ export function WorkspaceView(props: WorkspaceViewProps) {
           <button className="toolbar-button" type="button" disabled={!activeTab} onClick={() => props.onSplit('horizontal')} title="向右拆分 (Ctrl+Shift+E)"><span className="split-glyph">▥</span>向右拆分</button>
           <button className="toolbar-button" type="button" disabled={!activeTab} onClick={() => props.onSplit('vertical')} title="向下拆分 (Ctrl+Shift+D)"><span className="split-glyph">▤</span>向下拆分</button>
           <button className={activeTab && sftpPanes.has(activeTab.activePaneId) ? 'toolbar-button active' : 'toolbar-button'} type="button" disabled={!activeSessionId} onClick={toggleSftp}><Icon name="folder" />文件</button>
+          <button className={operationsOpen ? 'toolbar-button active' : 'toolbar-button'} type="button" onClick={() => setOperationsOpen((value) => !value)}><Icon name="server" />运维</button>
           <button className="primary-button" type="button" onClick={props.onNewConnection}><Icon name="plus" />新建连接</button>
         </div>
       </header>
@@ -100,6 +103,7 @@ export function WorkspaceView(props: WorkspaceViewProps) {
         ))}
       </div>
       <footer className="workspace-footer"><span><Icon name="shield" />布局仅保存连接入口，不保存终端内容或秘密</span><span>{activeTab ? `${leafNodes(activeTab.root).length}/10 窗格` : 'IPC v1'}</span></footer>
+      {operationsOpen && <OperationsPanel sessions={props.sessions} activeSessionId={activeSessionId} onClose={() => setOperationsOpen(false)} />}
     </section>
   )
 }

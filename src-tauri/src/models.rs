@@ -80,6 +80,35 @@ pub struct RemoteDirectoryListing {
     pub next_cursor: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTextFile {
+    pub path: String,
+    pub content: String,
+    pub size: u64,
+    pub modified_at: Option<String>,
+    pub permission_mode: Option<u32>,
+    pub version: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerMetricsSnapshot {
+    pub session_id: String,
+    pub captured_at: String,
+    pub uptime_seconds: Option<u64>,
+    pub load: Option<[f64; 3]>,
+    pub memory: Option<MetricMemory>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetricMemory {
+    pub total: u64,
+    pub used: u64,
+    pub available: u64,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TransferDirection {
