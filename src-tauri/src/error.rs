@@ -135,6 +135,15 @@ impl AppError {
         Self::new(code, "credential", message, Some(details.into()), retryable)
     }
 
+    pub fn update(
+        code: &'static str,
+        message: impl Into<String>,
+        details: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        Self::new(code, "update", message, Some(details.into()), retryable)
+    }
+
     pub fn asset_not_found(kind: &'static str, id: &str) -> Self {
         Self::new(
             "ASSET-NOT-FOUND",

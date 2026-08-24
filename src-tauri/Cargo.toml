@@ -1,6 +1,6 @@
 [package]
 name = "terminalt"
-version = "0.1.0-14"
+version = "0.1.0-15"
 description = "Local-first Windows SSH and SFTP client"
 authors = ["TerminalT Contributors"]
 license = "MIT"
@@ -29,6 +29,9 @@ russh = { version = "0.62.6", default-features = false, features = ["flate2", "r
 tauri-plugin-dialog = "2"
 zeroize = "1"
 russh-sftp = "2.3.0"
+tauri-plugin-updater = "=2.10.1"
+sha2 = "0.10"
+reqwest = { version = "0.13", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_Storage_FileSystem"] }

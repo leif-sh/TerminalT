@@ -11,6 +11,9 @@ node_modules
 dist
 dist-ssr
 *.local
+src-tauri/tauri.release.conf.json
+latest.json
+release-provenance.json
 
 # Editor directories and files
 .vscode/*

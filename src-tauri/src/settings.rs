@@ -24,12 +24,15 @@ pub struct AppSettings {
     pub keepalive_enabled: bool,
     pub keepalive_seconds: u64,
     pub default_download_directory: String,
+    pub check_updates_on_startup: bool,
+    pub last_update_check_at: Option<String>,
+    pub last_update_check_result: Option<String>,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: 2,
             font_family: "JetBrains Mono, Cascadia Code, Consolas, monospace".to_owned(),
             font_size: 14,
             line_height: 1.2,
@@ -42,13 +45,16 @@ impl Default for AppSettings {
             keepalive_enabled: true,
             keepalive_seconds: 30,
             default_download_directory: String::new(),
+            check_updates_on_startup: true,
+            last_update_check_at: None,
+            last_update_check_result: None,
         }
     }
 }
 
 impl AppSettings {
     fn validate(&self) -> Result<(), AppError> {
-        if self.schema_version != 1 {
+        if self.schema_version != 2 {
             return Err(AppError::validation("设置文件版本不受支持"));
         }
         if self.font_family.trim().is_empty() || self.font_family.chars().count() > 256 {
@@ -75,6 +81,17 @@ impl AppSettings {
         if self.keepalive_enabled && !(5..=300).contains(&self.keepalive_seconds) {
             return Err(AppError::validation("Keepalive 间隔必须为 5～300 秒"));
         }
+        if self
+            .last_update_check_at
+            .as_ref()
+            .is_some_and(|value| value.chars().count() > 64)
+            || self
+                .last_update_check_result
+                .as_ref()
+                .is_some_and(|value| value.chars().count() > 160)
+        {
+            return Err(AppError::validation("更新检查记录过长"));
+        }
         Ok(())
     }
 }
@@ -97,11 +114,42 @@ impl SettingsStore {
             .lock()
             .map_err(|_| AppError::asset_storage("设置服务不可用", "settings lock poisoned"))?;
         let mut settings = if self.path.exists() {
-            serde_json::from_slice::<AppSettings>(
-                &fs::read(&self.path)
-                    .map_err(|error| AppError::asset_storage("无法读取设置", error.to_string()))?,
-            )
-            .map_err(|error| AppError::asset_storage("设置文件已损坏", error.to_string()))?
+            let bytes = fs::read(&self.path)
+                .map_err(|error| AppError::asset_storage("无法读取设置", error.to_string()))?;
+            let mut settings = serde_json::from_slice::<AppSettings>(&bytes)
+                .map_err(|error| AppError::asset_storage("设置文件已损坏", error.to_string()))?;
+            if settings.schema_version == 1 {
+                let backup = self.path.with_extension("json.v1.bak");
+                if !backup.exists() {
+                    atomic_write(&backup, &bytes).map_err(|error| {
+                        AppError::update(
+                            "UPDATE-MIGRATION-FAILED",
+                            "无法备份旧版设置，已停止迁移",
+                            error.message,
+                            false,
+                        )
+                    })?;
+                }
+                settings.schema_version = 2;
+                let migrated = serde_json::to_vec_pretty(&settings).map_err(|error| {
+                    AppError::update(
+                        "UPDATE-MIGRATION-FAILED",
+                        "无法迁移设置，原始文件保持不变",
+                        error.to_string(),
+                        false,
+                    )
+                })?;
+                settings.validate()?;
+                atomic_write(&self.path, &migrated).map_err(|error| {
+                    AppError::update(
+                        "UPDATE-MIGRATION-FAILED",
+                        "无法写入迁移后的设置，原始备份已保留",
+                        error.message,
+                        false,
+                    )
+                })?;
+            }
+            settings
         } else {
             AppSettings::default()
         };
@@ -159,7 +207,9 @@ fn writable_directory(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::AppSettings;
+    use std::fs;
+
+    use super::{AppSettings, SettingsStore};
     #[test]
     fn validates_boundaries() {
         let mut settings = AppSettings {
@@ -170,5 +220,55 @@ mod tests {
         settings.font_size = 10;
         settings.connection_timeout_seconds = 60;
         assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn migrates_schema_one_after_preserving_the_original() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let legacy = serde_json::json!({
+            "schemaVersion": 1,
+            "fontFamily": "Consolas",
+            "fontSize": 14,
+            "lineHeight": 1.2,
+            "theme": "dark",
+            "cursorStyle": "bar",
+            "cursorBlink": true,
+            "scrollback": 10000,
+            "confirmCloseSession": true,
+            "connectionTimeoutSeconds": 15,
+            "keepaliveEnabled": true,
+            "keepaliveSeconds": 30,
+            "defaultDownloadDirectory": directory.path()
+        });
+        fs::write(&path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+
+        let loaded = SettingsStore::new(path.clone())
+            .load(directory.path())
+            .unwrap();
+
+        assert_eq!(loaded.schema_version, 2);
+        assert!(loaded.check_updates_on_startup);
+        let backup: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.with_extension("json.v1.bak")).unwrap()).unwrap();
+        assert_eq!(backup["schemaVersion"], 1);
+    }
+
+    #[test]
+    fn rejects_future_schema_without_overwriting_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let future = AppSettings {
+            schema_version: 99,
+            default_download_directory: directory.path().display().to_string(),
+            ..AppSettings::default()
+        };
+        let bytes = serde_json::to_vec_pretty(&future).unwrap();
+        fs::write(&path, &bytes).unwrap();
+
+        assert!(SettingsStore::new(path.clone())
+            .load(directory.path())
+            .is_err());
+        assert_eq!(fs::read(path).unwrap(), bytes);
     }
 }

@@ -16,10 +16,13 @@ export interface TerminalSettings {
   keepaliveSeconds: number
   connectionTimeoutSeconds: number
   defaultDownloadDirectory: string
+  checkUpdatesOnStartup: boolean
+  lastUpdateCheckAt?: string
+  lastUpdateCheckResult?: string
 }
 
 export const defaultTerminalSettings: TerminalSettings = {
-  schemaVersion: 1,
+  schemaVersion: 2,
   fontFamily: 'JetBrains Mono, Cascadia Code, Consolas, monospace',
   fontSize: 14,
   lineHeight: 1.2,
@@ -32,6 +35,7 @@ export const defaultTerminalSettings: TerminalSettings = {
   keepaliveSeconds: 30,
   connectionTimeoutSeconds: 15,
   defaultDownloadDirectory: '',
+  checkUpdatesOnStartup: true,
 }
 
 export const terminalThemes: Record<TerminalThemeName, ITheme> = {
@@ -59,7 +63,7 @@ export function normalizeTerminalSettings(value: unknown): TerminalSettings {
   if (!value || typeof value !== 'object') return { ...defaultTerminalSettings }
   const input = value as Partial<TerminalSettings>
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     fontFamily: typeof input.fontFamily === 'string' && input.fontFamily.trim()
       ? input.fontFamily.trim()
       : defaultTerminalSettings.fontFamily,
@@ -80,6 +84,11 @@ export function normalizeTerminalSettings(value: unknown): TerminalSettings {
     keepaliveSeconds: clampNumber(input.keepaliveSeconds, 5, 300, defaultTerminalSettings.keepaliveSeconds),
     connectionTimeoutSeconds: clampNumber(input.connectionTimeoutSeconds, 5, 60, defaultTerminalSettings.connectionTimeoutSeconds),
     defaultDownloadDirectory: typeof input.defaultDownloadDirectory === 'string' ? input.defaultDownloadDirectory : '',
+    checkUpdatesOnStartup: typeof input.checkUpdatesOnStartup === 'boolean'
+      ? input.checkUpdatesOnStartup
+      : defaultTerminalSettings.checkUpdatesOnStartup,
+    lastUpdateCheckAt: normalizeOptionalText(input.lastUpdateCheckAt, 64),
+    lastUpdateCheckResult: normalizeOptionalText(input.lastUpdateCheckResult, 160),
   }
 }
 
@@ -87,4 +96,10 @@ function clampNumber(value: unknown, minimum: number, maximum: number, fallback:
   return typeof value === 'number' && Number.isFinite(value)
     ? Math.min(maximum, Math.max(minimum, value))
     : fallback
+}
+
+function normalizeOptionalText(value: unknown, maximumLength: number): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim()
+  return normalized && normalized.length <= maximumLength ? normalized : undefined
 }

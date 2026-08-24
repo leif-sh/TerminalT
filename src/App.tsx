@@ -7,6 +7,7 @@ import { SftpPanel } from './features/sftp/SftpPanel'
 import { useSessionController } from './features/sessions/useSessionController'
 import { ConnectionDialog } from './features/connections/ConnectionDialog'
 import { TunnelsView } from './features/tunnels/TunnelsView'
+import { UpdateSettings, UpdateStartupCheck } from './features/updates/UpdateSettings'
 import type { ConnectionAssetSnapshot, ConnectionDraft, ConnectionProfile, ConnectionRequest, HostKeyApproval, SaveConnectionRequest } from './domain/connection/types'
 import { draftFromProfile, filterConnections, initialConnectionDraft, parseQuickTarget, toReconnectDraft } from './domain/connection/types'
 import {
@@ -254,7 +255,7 @@ function App() {
         ) : view === 'tunnels' ? (
           <TunnelsView assets={assets} sessions={sessions} onAssetsChanged={refreshAssets} />
         ) : (
-          <SettingsView settings={terminalSettings} assets={assets} error={settingsError} onAssetsChanged={refreshAssets} onChange={(value) => void updateSettings(value)} />
+          <SettingsView currentVersion={health?.appVersion ?? '—'} settings={terminalSettings} assets={assets} error={settingsError} onAssetsChanged={refreshAssets} onChange={(value) => void updateSettings(value)} />
         )}
       </section>
       <ConnectionDialog
@@ -312,6 +313,7 @@ function App() {
           await refreshAssets()
         }}
       />
+      <UpdateStartupCheck currentVersion={health?.appVersion ?? '—'} settings={terminalSettings} onChange={(value) => void updateSettings(value)} />
     </main>
   )
 }
@@ -556,8 +558,8 @@ function EmptyWorkspace({
   )
 }
 
-function SettingsView({ settings, assets, error, onChange, onAssetsChanged }: { settings: TerminalSettings; assets?: ConnectionAssetSnapshot; error?: string; onChange: (settings: TerminalSettings) => void; onAssetsChanged: () => Promise<void> }) {
-  const [section, setSection] = useState<'general' | 'terminal' | 'security' | 'logs'>('terminal')
+function SettingsView({ currentVersion, settings, assets, error, onChange, onAssetsChanged }: { currentVersion: string; settings: TerminalSettings; assets?: ConnectionAssetSnapshot; error?: string; onChange: (settings: TerminalSettings) => void; onAssetsChanged: () => Promise<void> }) {
+  const [section, setSection] = useState<'general' | 'terminal' | 'security' | 'updates' | 'logs'>('terminal')
   const [hostKeys, setHostKeys] = useState<Awaited<ReturnType<typeof listHostKeys>>>([])
   const [message, setMessage] = useState<string>()
   const [logPath, setLogPath] = useState('')
@@ -576,6 +578,7 @@ function SettingsView({ settings, assets, error, onChange, onAssetsChanged }: { 
         <button className={section === 'general' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('general')}><Icon name="settings" />通用与连接</button>
         <button className={section === 'terminal' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('terminal')}><Icon name="terminal" />{t('terminalSettings')}</button>
         <button className={section === 'security' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('security')}><Icon name="shield" />安全与数据</button>
+        <button className={section === 'updates' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('updates')}><Icon name="server" />安全更新</button>
         <button className={section === 'logs' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('logs')}><Icon name="server" />诊断日志</button>
       </aside>
       <div className="settings-content">
@@ -617,6 +620,7 @@ function SettingsView({ settings, assets, error, onChange, onAssetsChanged }: { 
           <button type="button" onClick={() => { if (window.confirm('清除全部快速连接历史？')) void clearRecentTargets().then(onAssetsChanged) }}>清除最近历史（{assets?.recentTargets.length ?? 0}）</button>
           <button className="danger" type="button" onClick={() => { if (window.confirm('清除全部主机指纹？下次连接将重新确认服务器身份。')) void clearHostKeys().then(() => setHostKeys([])) }}>清除全部指纹</button>
         </div><div className="settings-records">{hostKeys.map((record) => <div key={`${record.host}:${record.port}`}><strong>{record.host}:{record.port}</strong><span>{record.algorithm} · {record.fingerprintSha256} · {new Date(record.trustedAt).toLocaleString()}</span><button type="button" onClick={() => void deleteHostKey(record.host, record.port).then(() => listHostKeys().then(setHostKeys))}>删除</button></div>)}</div></>}
+        {section === 'updates' && <UpdateSettings currentVersion={currentVersion} settings={settings} onChange={onChange} />}
         {section === 'logs' && <><header><span className="eyebrow">DIAGNOSTICS</span><h2>诊断日志</h2><p>保留 7 天、最多 10 MB；不记录终端正文、密码或私钥内容。</p></header><div className="settings-card settings-actions-card"><span className="log-path">{logPath}</span><button type="button" onClick={() => void navigator.clipboard.writeText(logPath)}>复制日志位置</button><button type="button" onClick={async () => { const path = await save({ defaultPath: 'terminalt-diagnostics.log' }); if (path) setMessage(`已导出 ${(await exportDiagnostics(path)).files} 个日志文件`) }}>导出脱敏日志</button><button className="danger" type="button" onClick={() => { if (window.confirm('清除全部本地诊断日志？')) void clearDiagnostics().then(() => setMessage('诊断日志已清除')) }}>清除日志</button></div></>}
       </div>
     </section>

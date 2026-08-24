@@ -293,6 +293,40 @@
 .settings-content h2 { margin: 8px 0; font-size: 25px; }
 .settings-content header p { color: #70829a; font-size: 12px; line-height: 1.6; }
 .settings-card { max-width: 680px; overflow: hidden; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-card); }
+.update-card, .update-release-card { overflow: visible; }
+.update-version-row { min-height: 72px; display: flex; align-items: center; gap: 14px; padding: 0 18px; border-bottom: 1px solid rgba(81, 121, 173, .13); }
+.update-version-row > div { display: grid; gap: 4px; margin-right: auto; }
+.update-version-row span, .update-last-check span { color: #6f829b; font-size: 9px; }
+.update-version-row strong, .update-release-heading strong { color: #e2ebf7; font: 15px Consolas, monospace; }
+.update-channel { border: 1px solid rgba(50, 215, 168, .25); border-radius: 999px; padding: 4px 7px; color: #63d9b8 !important; background: rgba(20, 92, 72, .2); font: 8px Consolas, monospace !important; letter-spacing: .08em; }
+.update-version-row button, .update-actions button, .update-download button { min-height: 32px; border: 1px solid rgba(65, 130, 224, .42); border-radius: 7px; padding: 0 12px; color: #b9cff0; background: rgba(35, 83, 153, .32); cursor: pointer; font-size: 10px; }
+.update-version-row button:disabled, .update-actions button:disabled { opacity: .5; cursor: wait; }
+.update-version-row button:focus-visible, .update-actions button:focus-visible, .update-download button:focus-visible { outline: 2px solid #5f8cff; outline-offset: 2px; }
+.update-startup-setting { min-height: 66px; display: flex; align-items: center; gap: 12px; padding: 0 18px; border-bottom: 1px solid rgba(81, 121, 173, .13); cursor: pointer; }
+.update-startup-setting span { display: grid; gap: 4px; }
+.update-startup-setting strong { color: #b7c7da; font-size: 11px; }
+.update-startup-setting small { color: #697d96; font-size: 9px; }
+.update-last-check { min-height: 52px; display: grid; grid-template-columns: 76px 1fr auto; align-items: center; gap: 10px; padding: 0 18px; }
+.update-last-check strong { color: #96aac2; font-size: 10px; }
+.update-last-check time, .update-release-heading time { color: #58708d; font: 9px Consolas, monospace; }
+.update-release-card { display: grid; gap: 13px; margin-top: 14px; padding: 17px 18px; }
+.update-release-heading { display: flex; align-items: baseline; gap: 10px; }
+.update-release-heading span { color: #748aa5; font-size: 9px; }
+.update-release-heading time { margin-left: auto; }
+.update-release-card pre { max-height: 180px; overflow: auto; margin: 0; color: #8fa5bf; white-space: pre-wrap; overflow-wrap: anywhere; font: 9px/1.65 Consolas, monospace; }
+.update-migration-warning { margin: 0; border-left: 2px solid #fbbf24; padding: 7px 9px; color: #d4b66c; background: rgba(106, 75, 13, .16); font-size: 9px; }
+.update-download { display: grid; grid-template-columns: 1fr auto auto; align-items: center; gap: 9px; }
+.update-download progress { width: 100%; height: 5px; accent-color: #4f8cff; }
+.update-download span { color: #7892b2; font-size: 9px; }
+.update-download button { min-height: 27px; color: #d999a6; border-color: rgba(251, 113, 133, .28); background: rgba(95, 30, 43, .2); }
+.update-actions { display: flex; justify-content: flex-end; }
+.update-actions button { color: #e6f0ff; background: #285fae; }
+.update-error { max-width: 656px; display: grid; gap: 5px; margin-top: 14px; border: 1px solid rgba(251, 113, 133, .34); border-radius: 9px; padding: 11px 12px; color: #eaa3af; background: rgba(90, 25, 39, .26); font-size: 10px; }
+.update-error strong, .update-error code { font-family: Consolas, monospace; }
+.update-error details { color: #9f6873; }
+.update-error code { display: block; margin-top: 5px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 9px; }
+.update-security-note { max-width: 656px; margin-top: 14px; }
+.update-security-mark { width: 30px; height: 30px; display: grid; place-items: center; border-radius: 8px; color: #32d7a8; background: rgba(30, 116, 90, .23); }
 .setting-row { min-height: 74px; display: grid; grid-template-columns: auto 1fr auto; gap: 13px; align-items: center; padding: 0 18px; border-bottom: 1px solid rgba(81, 121, 173, .13); }
 .setting-row:last-child { border-bottom: 0; }
 .setting-icon { width: 34px; height: 34px; display: grid; place-items: center; border-radius: 8px; color: #6a9dff; background: rgba(35, 80, 147, .23); }

@@ -12,6 +12,7 @@ mod settings;
 mod ssh_client;
 mod transfer_registry;
 mod tunnel;
+mod updater;
 
 use chrono::Utc;
 use error::AppError;
@@ -87,6 +88,58 @@ fn health_check() -> HealthResponse {
         protocol_version: IPC_PROTOCOL_VERSION,
         app_version: env!("CARGO_PKG_VERSION"),
     }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateRuntimeSummary {
+    sessions: usize,
+    transfers: usize,
+    tunnels: usize,
+}
+
+#[tauri::command]
+fn update_runtime_summary(
+    sessions: State<'_, SessionRegistry>,
+    transfers: State<'_, transfer_registry::TransferRegistry>,
+    tunnels: State<'_, tunnel::TunnelRegistry>,
+) -> Result<UpdateRuntimeSummary, AppError> {
+    Ok(UpdateRuntimeSummary {
+        sessions: sessions.size()?,
+        transfers: transfers.active_count()?,
+        tunnels: tunnels.active_count()?,
+    })
+}
+
+#[tauri::command]
+async fn check_for_update(
+    app: AppHandle,
+    store: State<'_, updater::UpdateStore>,
+) -> Result<Option<updater::UpdateCandidate>, AppError> {
+    store.check(&app).await
+}
+
+#[tauri::command]
+async fn download_update(
+    app: AppHandle,
+    store: State<'_, updater::UpdateStore>,
+) -> Result<(), AppError> {
+    store.download(&app).await
+}
+
+#[tauri::command]
+fn cancel_update(store: State<'_, updater::UpdateStore>) {
+    store.cancel();
+}
+
+#[tauri::command]
+async fn install_update(
+    app: AppHandle,
+    store: State<'_, updater::UpdateStore>,
+) -> Result<(), AppError> {
+    let (update, bytes) = store.take_prepared()?;
+    shutdown_runtime(&app, true).await?;
+    updater::install(update, bytes, &app)
 }
 
 #[tauri::command]
@@ -1043,7 +1096,9 @@ pub fn run() {
         .manage(tunnel::TunnelRegistry::default())
         .manage(OperationRegistry::default())
         .manage(authentication::AuthenticationBroker::default())
+        .manage(updater::UpdateStore::default())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             let asset_path = data_dir.join("connections.json");
@@ -1097,6 +1152,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             health_check,
+            update_runtime_summary,
+            check_for_update,
+            download_update,
+            cancel_update,
+            install_update,
             load_settings,
             save_settings,
             save_window_state,
@@ -1155,38 +1215,67 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
-            match tauri::async_runtime::block_on(
-                app_handle
-                    .state::<tunnel::TunnelRegistry>()
-                    .stop_all_bounded(time::Duration::from_secs(2)),
-            ) {
-                Ok(true) => {}
-                Ok(false) => log::warn!("tunnel shutdown exceeded the 2 second deadline"),
-                Err(error) => log::error!("{}: {}", error.code, error.message),
-            }
-            match tauri::async_runtime::block_on(
-                app_handle
-                    .state::<SessionRegistry>()
-                    .close_all_bounded(time::Duration::from_secs(2)),
-            ) {
-                Ok(true) => {}
-                Ok(false) => log::warn!("session shutdown exceeded the 2 second deadline"),
-                Err(error) => log::error!("{}: {}", error.code, error.message),
-            }
-            if let Err(error) = app_handle.state::<OperationRegistry>().cancel_all() {
+            if let Err(error) = tauri::async_runtime::block_on(shutdown_runtime(app_handle, false))
+            {
                 log::error!("{}: {}", error.code, error.message);
-            }
-            match tauri::async_runtime::block_on(
-                app_handle
-                    .state::<connection_pool::ConnectionPool>()
-                    .shutdown_all_bounded(time::Duration::from_secs(2)),
-            ) {
-                Ok(true) => {}
-                Ok(false) => log::warn!("connection pool shutdown exceeded the 2 second deadline"),
-                Err(error) => log::error!("{}: {}", error.code, error.message),
             }
         }
     });
+}
+
+async fn shutdown_runtime(app: &AppHandle, for_update: bool) -> Result<(), AppError> {
+    let started = std::time::Instant::now();
+    let mut failures = Vec::new();
+    if let Err(error) = app.state::<OperationRegistry>().cancel_all() {
+        failures.push(error.code.to_owned());
+    }
+    match app
+        .state::<tunnel::TunnelRegistry>()
+        .stop_all_bounded(time::Duration::from_secs(2))
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => failures.push("TUNNEL-SHUTDOWN-TIMEOUT".to_owned()),
+        Err(error) => failures.push(error.code.to_owned()),
+    }
+    match app
+        .state::<SessionRegistry>()
+        .close_all_bounded(time::Duration::from_secs(2))
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => failures.push("SESSION-SHUTDOWN-TIMEOUT".to_owned()),
+        Err(error) => failures.push(error.code.to_owned()),
+    }
+    match app
+        .state::<connection_pool::ConnectionPool>()
+        .shutdown_all_bounded(time::Duration::from_secs(2))
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => failures.push("POOL-SHUTDOWN-TIMEOUT".to_owned()),
+        Err(error) => failures.push(error.code.to_owned()),
+    }
+    let purpose = if for_update { "update" } else { "exit" };
+    app.state::<diagnostics::DiagnosticLog>().record(
+        "runtime-shutdown",
+        failures.first().map(String::as_str),
+        &format!(
+            "purpose={purpose} duration_ms={} failures={}",
+            started.elapsed().as_millis(),
+            failures.len()
+        ),
+    );
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(AppError::update(
+            "UPDATE-INSTALL-FAILED",
+            "活动任务未能安全关闭，已停止安装",
+            failures.join(","),
+            true,
+        ))
+    }
 }
 
 #[cfg(test)]

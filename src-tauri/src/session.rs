@@ -399,8 +399,7 @@ impl SessionRegistry {
         .is_ok())
     }
 
-    #[cfg(test)]
-    fn size(&self) -> Result<usize, AppError> {
+    pub fn size(&self) -> Result<usize, AppError> {
         self.sessions
             .lock()
             .map(|sessions| sessions.len())

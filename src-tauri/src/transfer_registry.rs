@@ -99,6 +99,19 @@ impl TransferRegistry {
         Ok(())
     }
 
+    pub fn active_count(&self) -> Result<usize, AppError> {
+        Ok(self
+            .lock()?
+            .values()
+            .filter(|task| {
+                matches!(
+                    task.status,
+                    TransferStatus::Queued | TransferStatus::Scanning | TransferStatus::Running
+                )
+            })
+            .count())
+    }
+
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, TransferTask>>, AppError> {
         self.tasks.lock().map_err(|_| {
             AppError::sftp(

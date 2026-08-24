@@ -160,6 +160,21 @@ impl TunnelRegistry {
         Ok(entries.values().map(snapshot).collect())
     }
 
+    pub fn active_count(&self) -> Result<usize, AppError> {
+        Ok(self
+            .entries
+            .lock()
+            .map_err(|_| registry_unavailable())?
+            .values()
+            .filter(|entry| {
+                matches!(
+                    entry.state.status,
+                    TunnelStatus::Starting | TunnelStatus::Running | TunnelStatus::Stopping
+                )
+            })
+            .count())
+    }
+
     pub fn by_profile(&self, profile_id: &str) -> Result<Option<TunnelRuntimeState>, AppError> {
         let entries = self.entries.lock().map_err(|_| registry_unavailable())?;
         Ok(entries

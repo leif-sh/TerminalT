@@ -2,10 +2,28 @@ name: Release candidate
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing signed tag to publish, for example v0.1.0-15
+        required: true
+        type: string
+      publish:
+        description: Publish the signed artifacts to a GitHub Release
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
 
 jobs:
   bundle:
     runs-on: windows-latest
+    env:
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+      TERMINALT_RELEASE_TAG: ${{ inputs.release_tag }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -25,5 +43,24 @@ jobs:
           name: terminalt-windows-candidate
           path: |
             src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/nsis/*.exe.sig
             release-checksums.sha256
+            latest.json
+            release-provenance.json
           if-no-files-found: error
+      - name: Create draft release candidate
+        if: ${{ !inputs.publish }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          $installer = (Get-ChildItem -LiteralPath 'src-tauri/target/release/bundle/nsis' -Filter '*.exe' | Select-Object -First 1).FullName
+          gh release create "$env:RELEASE_TAG" --verify-tag --draft --title "TerminalT $env:RELEASE_TAG" $installer "$installer.sig" release-checksums.sha256 latest.json release-provenance.json
+      - name: Publish approved draft
+        if: ${{ inputs.publish }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: gh release edit "$env:RELEASE_TAG" --draft=false --latest
