@@ -11,6 +11,9 @@ if (!privateKey) {
 }
 
 const config = {
+  bundle: {
+    createUpdaterArtifacts: true,
+  },
   plugins: {
     updater: {
       pubkey: publicKey,

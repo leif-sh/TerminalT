@@ -28,7 +28,7 @@
   },
   "bundle": {
     "active": true,
-    "createUpdaterArtifacts": true,
+    "createUpdaterArtifacts": false,
     "targets": ["nsis"],
     "publisher": "TerminalT Contributors",
     "copyright": "Copyright © 2026 TerminalT Contributors",
