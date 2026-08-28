@@ -36,12 +36,14 @@ import {
 
 interface ConnectionDialogProps {
   open: boolean
+  autoConnect?: boolean
   initialDraft?: ConnectionDraft
   groups?: ConnectionGroup[]
   connections?: ConnectionProfile[]
   reconnecting?: boolean
   keepalive: { enabled: boolean; seconds: number }
   onClose: () => void
+  onEditRequested?: () => void
   onSave?: (request: ReturnType<typeof toSaveConnectionRequest>) => Promise<void>
   onConnect: (
     operationId: string,
@@ -60,12 +62,14 @@ type Intent = 'test' | 'connect'
 
 export function ConnectionDialog({
   open: visible,
+  autoConnect = false,
   initialDraft: suppliedDraft,
   groups = [],
   connections = [],
   reconnecting = false,
   keepalive,
   onClose,
+  onEditRequested,
   onSave,
   onConnect,
   onConnectSaved,
@@ -76,6 +80,8 @@ export function ConnectionDialog({
   const [intent, setIntent] = useState<Intent>('connect')
   const [operationId, setOperationId] = useState<string>()
   const operationIdRef = useRef<string | undefined>(undefined)
+  const autoConnectAttemptRef = useRef<string | undefined>(undefined)
+  const beginRef = useRef<(intent: Intent) => Promise<void>>(async () => {})
   const [progress, setProgress] = useState('')
   const [commandError, setCommandError] = useState<AppCommandError>()
   const [testResult, setTestResult] = useState<number>()
@@ -168,6 +174,7 @@ export function ConnectionDialog({
       setPromptAnswers({})
       setAgentIdentities(undefined)
       setAgentError(undefined)
+      autoConnectAttemptRef.current = undefined
     }
   }, [visible, suppliedDraft])
 
@@ -175,8 +182,6 @@ export function ConnectionDialog({
     () => toConnectionRequest(draft, undefined, keepalive),
     [draft, keepalive],
   )
-
-  if (!visible) return null
 
   const update = <Key extends keyof ConnectionDraft>(key: Key, value: ConnectionDraft[Key]) => {
     setDraft((current) => ({ ...current, [key]: value }))
@@ -272,6 +277,7 @@ export function ConnectionDialog({
     setProgress('')
         setAuthenticationPrompt(undefined)
         operationIdRef.current = undefined
+    if (autoConnect) onClose()
   }
 
   const submitAuthenticationPrompt = async () => {
@@ -328,14 +334,25 @@ export function ConnectionDialog({
     }
   }
 
+  beginRef.current = begin
+
+  useEffect(() => {
+    if (!visible || !autoConnect || !suppliedDraft?.id || draft.id !== suppliedDraft.id) return
+    if (operationId || inspection || commandError || autoConnectAttemptRef.current === suppliedDraft.id) return
+    autoConnectAttemptRef.current = suppliedDraft.id
+    void beginRef.current('connect')
+  }, [autoConnect, commandError, draft.id, inspection, operationId, suppliedDraft?.id, visible])
+
+  if (!visible) return null
+
   return (
     <div className="dialog-backdrop" role="presentation">
-      <section className="connection-dialog" role="dialog" aria-modal="true" aria-labelledby="connection-dialog-title">
+      <section className={autoConnect ? 'connection-dialog auto-connect' : 'connection-dialog'} role="dialog" aria-modal="true" aria-labelledby="connection-dialog-title">
         <header className="dialog-header">
           <div>
-            <span className="eyebrow">{reconnecting ? 'RECONNECT SESSION' : draft.id ? 'EDIT CONNECTION' : 'NEW SSH SESSION'}</span>
-            <h2 id="connection-dialog-title">{reconnecting ? `重新连接 ${draft.name}` : draft.id ? '编辑连接' : '新建连接'}</h2>
-            <p>普通数据只保存连接信息，秘密仅在授权时写入 Windows 凭据库。</p>
+            <span className="eyebrow">{autoConnect ? 'OPEN SAVED CONNECTION' : reconnecting ? 'RECONNECT SESSION' : draft.id ? 'EDIT CONNECTION' : 'NEW SSH SESSION'}</span>
+            <h2 id="connection-dialog-title">{autoConnect ? `正在连接 ${draft.name}` : reconnecting ? `重新连接 ${draft.name}` : draft.id ? '编辑连接' : '新建连接'}</h2>
+            <p>{autoConnect ? `${draft.username}@${draft.host}:${draft.port}` : '普通数据只保存连接信息，秘密仅在授权时写入 Windows 凭据库。'}</p>
           </div>
           <button className="dialog-close" type="button" onClick={onClose} disabled={busy} aria-label="关闭"><Icon name="close" /></button>
         </header>
@@ -495,6 +512,13 @@ export function ConnectionDialog({
         {progress && <div className="connection-progress" role="status"><span className="progress-spinner" />{progress}</div>}
 
         <footer className="dialog-actions">
+          {autoConnect ? (
+            busy ? (
+              <button className="secondary-button danger" type="button" onClick={() => void cancel()}>取消连接</button>
+            ) : commandError ? (
+              <><button className="secondary-button" type="button" onClick={onClose}>关闭</button><button className="secondary-button" type="button" onClick={onEditRequested}>编辑连接</button><button className="primary-button" type="button" onClick={() => { setCommandError(undefined); autoConnectAttemptRef.current = undefined }}>重试</button></>
+            ) : null
+          ) : <>
           {onSave && <button className="secondary-button" type="button" onClick={() => void save()} disabled={busy}>保存</button>}
           {busy ? (
             <button className="secondary-button danger" type="button" onClick={() => void cancel()}>取消连接</button>
@@ -502,6 +526,7 @@ export function ConnectionDialog({
             <button className="secondary-button" type="button" onClick={() => void begin('test')} disabled={locked}>测试连接</button>
           )}
           <button className="primary-button" type="button" onClick={() => void begin('connect')} disabled={busy || locked}>连接</button>
+          </>}
         </footer>
       </section>
 
@@ -509,7 +534,7 @@ export function ConnectionDialog({
         <HostKeyDialog
           inspection={inspection}
           intent={intent}
-          onCancel={() => setInspection(undefined)}
+          onCancel={() => { setInspection(undefined); if (autoConnect) onClose() }}
           onApprove={(action) => void execute(intent, inspection, action)}
         />
       )}

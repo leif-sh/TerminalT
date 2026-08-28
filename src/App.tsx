@@ -31,6 +31,7 @@ function App() {
   const [health, setHealth] = useState<HealthResponse | null>(null)
   const [healthError, setHealthError] = useState<string>()
   const [connectionDialogOpen, setConnectionDialogOpen] = useState(false)
+  const [autoConnectSaved, setAutoConnectSaved] = useState(false)
   const [dialogDraft, setDialogDraft] = useState<ConnectionDraft>()
   const [quickSource, setQuickSource] = useState<string>()
   const [assets, setAssets] = useState<ConnectionAssetSnapshot>()
@@ -172,6 +173,7 @@ function App() {
   const reconnectTarget = sessions.find((session) => session.id === reconnectSessionId)
   const closeConnectionDialog = () => {
     setConnectionDialogOpen(false)
+    setAutoConnectSaved(false)
     setDialogDraft(undefined)
     setQuickSource(undefined)
     setReconnectSessionId(undefined)
@@ -245,6 +247,7 @@ function App() {
               error={assetError}
               onNewConnection={() => { setQuickSource(undefined); setDialogDraft({ ...initialConnectionDraft, timeoutSeconds: terminalSettings.connectionTimeoutSeconds }); setConnectionDialogOpen(true) }}
               onOpenConnection={(profile) => { setQuickSource(undefined); setDialogDraft(draftFromProfile(profile)); setConnectionDialogOpen(true) }}
+              onConnectConnection={(profile) => { setQuickSource(undefined); setDialogDraft(draftFromProfile(profile)); setAutoConnectSaved(true); setConnectionDialogOpen(true) }}
               onQuickConnection={(draft, source) => { setQuickSource(source); setDialogDraft({ ...draft, timeoutSeconds: terminalSettings.connectionTimeoutSeconds }); setConnectionDialogOpen(true) }}
               onCopy={(id) => runAssetAction(() => copyConnectionProfile(id))}
               onDelete={async (profile) => {
@@ -302,6 +305,7 @@ function App() {
       </section>
       <ConnectionDialog
         open={connectionDialogOpen}
+        autoConnect={autoConnectSaved}
         reconnecting={Boolean(reconnectTarget)}
         keepalive={{
           enabled: terminalSettings.keepaliveEnabled,
@@ -311,6 +315,7 @@ function App() {
         groups={assets?.groups}
         connections={assets?.connections}
         onClose={closeConnectionDialog}
+        onEditRequested={() => setAutoConnectSaved(false)}
         onSave={quickSource || reconnectTarget ? undefined : async (request: SaveConnectionRequest) => { await saveConnectionProfile(request); await refreshAssets() }}
         onConnect={async (
           operationId: string,
@@ -377,6 +382,7 @@ interface ConnectionsPanelProps {
   error?: string
   onNewConnection: () => void
   onOpenConnection: (profile: ConnectionProfile) => void
+  onConnectConnection: (profile: ConnectionProfile) => void
   onQuickConnection: (draft: ConnectionDraft, source: string) => void
   onCopy: (id: string) => Promise<void>
   onDelete: (profile: ConnectionProfile) => Promise<void>
@@ -385,7 +391,7 @@ interface ConnectionsPanelProps {
   onDeleteGroup: (id: string, name: string) => Promise<void>
 }
 
-function ConnectionsPanel({ assets, activeSessionTitles, error, onNewConnection, onOpenConnection, onQuickConnection, onCopy, onDelete, onCreateGroup, onRenameGroup, onDeleteGroup }: ConnectionsPanelProps) {
+function ConnectionsPanel({ assets, activeSessionTitles, error, onNewConnection, onOpenConnection, onConnectConnection, onQuickConnection, onCopy, onDelete, onCreateGroup, onRenameGroup, onDeleteGroup }: ConnectionsPanelProps) {
   const [query, setQuery] = useState('')
   const [quickTarget, setQuickTarget] = useState('')
   const [quickError, setQuickError] = useState<string>()
@@ -433,10 +439,10 @@ function ConnectionsPanel({ assets, activeSessionTitles, error, onNewConnection,
             <span><Icon name="chevron" />{group.name}</span>
             <span className="group-tools"><span className="count-badge">{profiles.length}</span>{group.id !== assets.defaultGroupId && <><button type="button" aria-label={`重命名${group.name}`} onClick={() => { const name = window.prompt('新的分组名称', group.name); if (name?.trim()) void onRenameGroup(group.id, name.trim()) }}>✎</button><button type="button" aria-label={`删除${group.name}`} onClick={() => void onDeleteGroup(group.id, group.name)}>×</button></>}</span>
           </div>
-          {profiles.map((profile) => <article className={selectedId === profile.id ? 'connection-list-item selected' : 'connection-list-item'} key={profile.id} onDoubleClick={() => onOpenConnection(profile)}>
+          {profiles.map((profile) => <article className={selectedId === profile.id ? 'connection-list-item selected' : 'connection-list-item'} key={profile.id} onDoubleClick={() => onConnectConnection(profile)}>
             <span className="connection-list-icon"><Icon name="server" /></span>
             <button className="connection-main" type="button" onClick={() => setSelectedId(profile.id)}><strong><span className={`status-dot ${activeSessionTitles.has(profile.name) ? 'online' : ''}`} />{profile.name}</strong><span>{profile.username}@{profile.host}:{profile.port}</span></button>
-            <div className="connection-actions"><button type="button" onClick={() => onOpenConnection(profile)} aria-label={`编辑${profile.name}`}>✎</button><button type="button" onClick={() => void onCopy(profile.id)} aria-label={`复制${profile.name}`}>⧉</button><button type="button" onClick={() => void onDelete(profile)} aria-label={`删除${profile.name}`}>×</button></div>
+            <div className="connection-actions" onDoubleClick={(event) => event.stopPropagation()}><button type="button" onClick={() => onOpenConnection(profile)} aria-label={`编辑${profile.name}`}>✎</button><button type="button" onClick={() => void onCopy(profile.id)} aria-label={`复制${profile.name}`}>⧉</button><button type="button" onClick={() => void onDelete(profile)} aria-label={`删除${profile.name}`}>×</button></div>
           </article>)}
         </section>
       })}

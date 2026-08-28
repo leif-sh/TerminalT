@@ -401,6 +401,8 @@
 
 .dialog-backdrop { position: fixed; z-index: 20; inset: 0; display: grid; place-items: center; padding: 24px; background: rgba(0, 5, 13, .78); backdrop-filter: blur(8px); }
 .connection-dialog { width: min(680px, calc(100vw - 48px)); max-height: calc(100vh - 48px); display: flex; flex-direction: column; overflow: hidden; border: 1px solid rgba(66, 135, 241, .42); border-radius: 15px; background: linear-gradient(160deg, rgba(8, 21, 39, .99), rgba(4, 11, 22, .99)); box-shadow: 0 30px 90px rgba(0, 0, 0, .55), 0 0 50px rgba(42, 91, 205, .12); }
+.connection-dialog.auto-connect { width: min(480px, calc(100vw - 48px)); }
+.connection-dialog.auto-connect .connection-form { display: none; }
 .dialog-header { display: flex; justify-content: space-between; gap: 20px; padding: 22px 24px 18px; border-bottom: 1px solid var(--border); }
 .dialog-header h2 { margin: 5px 0 5px; font-size: 20px; }
 .dialog-header p { margin: 0; color: #6f829a; font-size: 10px; }
