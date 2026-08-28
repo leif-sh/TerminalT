@@ -1,4 +1,4 @@
-import { useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { Icon } from '../../components/Icon'
 import type { ConnectionAssetSnapshot } from '../../domain/connection/types'
 import { leafNodes, type PaneNode, type RestorableSessionRef, type WorkspaceTab } from '../../domain/workspace/types'
@@ -7,6 +7,7 @@ import type { ManagedSession } from '../sessions/useSessionController'
 import { SftpPanel } from '../sftp/SftpPanel'
 import { TerminalView } from '../terminal/TerminalView'
 import { OperationsPanel } from '../operations/OperationsPanel'
+import { newlyAttachedSftpPanes } from './viewState'
 
 interface WorkspaceViewProps {
   tabs: WorkspaceTab[]
@@ -32,16 +33,26 @@ interface WorkspaceViewProps {
   onApplyTemplate: (panes: 1 | 2 | 4) => void
   onReconnectSession: (sessionId: string) => void
   onCancelAutoReconnect: (sessionId: string) => void
+  onOpenNavigation: () => void
 }
 
 export function WorkspaceView(props: WorkspaceViewProps) {
   const [sftpPanes, setSftpPanes] = useState<Set<string>>(() => new Set())
+  const seenSessionsByPane = useRef<Record<string, string>>({})
   const [draggedTabId, setDraggedTabId] = useState<string>()
   const [operationsOpen, setOperationsOpen] = useState(false)
   const activeTab = props.tabs.find((tab) => tab.id === props.activeTabId) ?? props.tabs[0]
   const activeSessionId = activeTab ? props.sessionsByPane[activeTab.activePaneId] : undefined
   const activeSession = props.sessions.find((session) => session.id === activeSessionId)
   const activeLeaf = activeTab ? leafNodes(activeTab.root).find((leaf) => leaf.id === activeTab.activePaneId) : undefined
+
+  useEffect(() => {
+    const newlyAttached = newlyAttachedSftpPanes(seenSessionsByPane.current, props.sessionsByPane)
+    seenSessionsByPane.current = { ...props.sessionsByPane }
+    if (newlyAttached.length > 0) {
+      setSftpPanes((current) => new Set([...current, ...newlyAttached]))
+    }
+  }, [props.sessionsByPane])
 
   const toggleSftp = () => {
     if (!activeSessionId || !activeTab) return
@@ -55,9 +66,12 @@ export function WorkspaceView(props: WorkspaceViewProps) {
   return (
     <section className="workspace" aria-label="终端工作区">
       <header className="workspace-toolbar">
-        <div>
-          <span className="workspace-context">{activeSession?.title ?? activeTab?.title ?? '终端工作区'}</span>
-          <span className="workspace-state"><span className={`status-dot ${activeSession?.status === 'connected' ? 'online' : ''}`} />{activeSession ? statusLabel(activeSession) : activeLeaf?.sessionRef ? '等待恢复连接' : '等待会话'}</span>
+        <div className="workspace-heading">
+          <button className="workspace-menu-button" type="button" aria-label="打开应用菜单" title="打开应用菜单" onClick={props.onOpenNavigation}><Icon name="menu" /></button>
+          <div>
+            <span className="workspace-context">{activeSession?.title ?? activeTab?.title ?? '终端工作区'}</span>
+            <span className="workspace-state"><span className={`status-dot ${activeSession?.status === 'connected' ? 'online' : ''}`} />{activeSession ? statusLabel(activeSession) : activeLeaf?.sessionRef ? '等待恢复连接' : '等待会话'}</span>
+          </div>
         </div>
         <div className="workspace-actions">
           <div className="layout-template" aria-label="布局模板">
@@ -92,12 +106,18 @@ export function WorkspaceView(props: WorkspaceViewProps) {
 
       <div className="workspace-content">
         {(props.error || props.warning) && <div className={props.error ? 'inline-error' : 'inline-warning'} role={props.error ? 'alert' : 'status'}>{props.error ?? props.warning}</div>}
+        {props.tabs.flatMap((tab) => leafNodes(tab.root).map((leaf) => {
+          const sessionId = props.sessionsByPane[leaf.id]
+          const session = props.sessions.find((candidate) => candidate.id === sessionId)
+          if (!session) return null
+          const visible = tab.id === activeTab?.id && leaf.id === tab.activePaneId && sftpPanes.has(leaf.id)
+          return <SftpPanel key={`${leaf.id}:${session.id}`} session={session} visible={visible} onClose={() => setSftpPanes((current) => { const next = new Set(current); next.delete(leaf.id); return next })} defaultDownloadDirectory={props.settings.defaultDownloadDirectory} />
+        }))}
         {!activeTab ? <EmptyWorkspace onNewConnection={props.onNewConnection} /> : props.tabs.map((tab) => (
           <div className="workspace-tab-surface" hidden={tab.id !== activeTab.id} key={tab.id}>
             <PaneTree
               node={tab.root} tab={tab} {...props}
-              activePaneId={tab.activePaneId} sftpPanes={sftpPanes}
-              onCloseSftp={(paneId) => setSftpPanes((current) => { const next = new Set(current); next.delete(paneId); return next })}
+              activePaneId={tab.activePaneId}
             />
           </div>
         ))}
@@ -112,8 +132,6 @@ interface PaneTreeProps extends WorkspaceViewProps {
   node: PaneNode
   tab: WorkspaceTab
   activePaneId: string
-  sftpPanes: Set<string>
-  onCloseSftp: (paneId: string) => void
 }
 
 function PaneTree(props: PaneTreeProps) {
@@ -135,7 +153,6 @@ function PaneTree(props: PaneTreeProps) {
         <div className="pane-content">
           {session ? <>
             <TerminalView session={session} active={active} settings={props.settings} onReconnect={() => props.onReconnectSession(session.id)} onCancelAutoReconnect={() => props.onCancelAutoReconnect(session.id)} />
-            <SftpPanel session={session} visible={active && props.sftpPanes.has(node.id)} onClose={() => props.onCloseSftp(node.id)} defaultDownloadDirectory={props.settings.defaultDownloadDirectory} />
           </> : (
             <div className="pane-placeholder">
               <span className="pane-placeholder-icon"><Icon name={node.sessionRef ? 'connection' : 'terminal'} /></span>

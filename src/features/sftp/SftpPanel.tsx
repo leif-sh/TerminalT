@@ -6,6 +6,7 @@ import type { RemoteDirectoryEntry, RemoteDirectoryListing, TransferConflictPoli
 import type { SessionState } from '../../domain/session/types'
 import { cancelTransfer, changeRemotePermissions, clearCompletedTransfers, createRemoteDirectory, deleteRemoteEntries, listenToTransferProgress, listRemoteDirectory, listTransferTasks, normalizeCommandError, readRemoteText, renameRemoteEntry, saveRemoteText, startTransfer, type AppCommandError } from '../../lib/ipc'
 import type { RemoteTextFile } from '../../domain/operations/types'
+import { mergeDirectoryPage } from './viewState'
 
 interface SftpPanelProps {
   session: SessionState
@@ -15,6 +16,7 @@ interface SftpPanelProps {
 }
 
 type Dialog = 'create' | 'rename' | 'delete' | 'permissions'
+type SftpViewMode = 'tree' | 'directory'
 
 function formatSize(size: number): string {
   if (size < 1024) return `${size} B`
@@ -29,7 +31,12 @@ function pathArray(value: string | string[] | null): string[] {
 }
 
 export function SftpPanel({ session, visible, onClose, defaultDownloadDirectory }: SftpPanelProps) {
+  const [viewMode, setViewMode] = useState<SftpViewMode>('tree')
   const [listing, setListing] = useState<RemoteDirectoryListing>()
+  const [treeRootPath, setTreeRootPath] = useState<string>()
+  const [treeListings, setTreeListings] = useState<Map<string, RemoteDirectoryListing>>(() => new Map())
+  const [expandedPaths, setExpandedPaths] = useState<Set<string>>(() => new Set())
+  const [treeLoadingPaths, setTreeLoadingPaths] = useState<Set<string>>(() => new Set())
   const [path, setPath] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<AppCommandError>()
@@ -51,7 +58,7 @@ export function SftpPanel({ session, visible, onClose, defaultDownloadDirectory 
     [listing, selectedPaths],
   )
 
-  const browse = useCallback(async (target?: string, cursor?: string) => {
+  const browse = useCallback(async (target?: string, cursor?: string, resetTreeRoot = false) => {
     if (session.status !== 'connected') return
     setLoading(true)
     setError(undefined)
@@ -60,6 +67,13 @@ export function SftpPanel({ session, visible, onClose, defaultDownloadDirectory 
       setListing((current) => cursor && current?.path === next.path
         ? { ...next, entries: [...current.entries, ...next.entries] }
         : next)
+      setTreeListings((current) => {
+        const updated = new Map(current)
+        updated.set(next.path, mergeDirectoryPage(updated.get(next.path), next, cursor))
+        return updated
+      })
+      setTreeRootPath((current) => resetTreeRoot || !current ? next.path : current)
+      if (resetTreeRoot) setExpandedPaths(new Set())
       setPath(next.path)
       if (!cursor) {
         const available = new Set(next.entries.map((entry) => entry.path))
@@ -93,7 +107,71 @@ export function SftpPanel({ session, visible, onClose, defaultDownloadDirectory 
 
   const submitPath = (event: FormEvent) => {
     event.preventDefault()
-    if (path.trim()) void browse(path.trim())
+    if (path.trim()) void browse(path.trim(), undefined, viewMode === 'tree')
+  }
+
+  const loadTreeDirectory = useCallback(async (target: string, cursor?: string) => {
+    if (session.status !== 'connected') return
+    setTreeLoadingPaths((current) => new Set(current).add(target))
+    setError(undefined)
+    try {
+      const next = await listRemoteDirectory(session.id, target, cursor)
+      setTreeListings((current) => {
+        const updated = new Map(current)
+        updated.set(next.path, mergeDirectoryPage(updated.get(next.path), next, cursor))
+        return updated
+      })
+    } catch (cause) {
+      setError(normalizeCommandError(cause))
+    } finally {
+      setTreeLoadingPaths((current) => { const next = new Set(current); next.delete(target); return next })
+    }
+  }, [session.id, session.status])
+
+  const toggleTreeDirectory = async (entry: RemoteDirectoryEntry) => {
+    if (expandedPaths.has(entry.path)) {
+      setExpandedPaths((current) => { const next = new Set(current); next.delete(entry.path); return next })
+      return
+    }
+    setExpandedPaths((current) => new Set(current).add(entry.path))
+    if (!treeListings.has(entry.path)) await loadTreeDirectory(entry.path)
+  }
+
+  const focusTreeDirectory = async (entry: RemoteDirectoryEntry) => {
+    let next = treeListings.get(entry.path)
+    if (!next && session.status === 'connected') {
+      setTreeLoadingPaths((current) => new Set(current).add(entry.path))
+      try {
+        next = await listRemoteDirectory(session.id, entry.path)
+        const loaded = next
+        setTreeListings((current) => new Map(current).set(loaded.path, loaded))
+      } catch (cause) {
+        setError(normalizeCommandError(cause))
+      } finally {
+        setTreeLoadingPaths((current) => { const updated = new Set(current); updated.delete(entry.path); return updated })
+      }
+    }
+    if (!next) return
+    setListing(next)
+    setPath(next.path)
+    setExpandedPaths((current) => new Set(current).add(entry.path))
+    setSelectedPaths(new Set())
+    setSelectionAnchor(undefined)
+  }
+
+  const chooseTreeEntry = (event: MouseEvent, entry: RemoteDirectoryEntry, parent: RemoteDirectoryListing) => {
+    setListing(parent)
+    setPath(parent.path)
+    if (event.ctrlKey || event.metaKey) {
+      setSelectedPaths((current) => {
+        const next = new Set(current)
+        if (next.has(entry.path)) next.delete(entry.path); else next.add(entry.path)
+        return next
+      })
+    } else {
+      setSelectedPaths(new Set([entry.path]))
+    }
+    setSelectionAnchor(undefined)
   }
 
   const chooseEntry = (event: MouseEvent, entry: RemoteDirectoryEntry, index: number) => {
@@ -221,7 +299,13 @@ export function SftpPanel({ session, visible, onClose, defaultDownloadDirectory 
     <aside ref={panelRef} className="sftp-panel" hidden={!visible} aria-label={`${session.title} 文件浏览器`} onDragOver={(event) => { event.preventDefault(); setDragging(true) }} onDragLeave={() => setDragging(false)} onDrop={dropFiles}>
       <header className="sftp-header">
         <div><Icon name="folder" /><strong>远端文件</strong><span>SFTP</span></div>
-        <button type="button" onClick={onClose} aria-label="关闭文件面板"><Icon name="close" /></button>
+        <div className="sftp-header-tools">
+          <div className="sftp-view-switch" aria-label="文件显示模式">
+            <button className={viewMode === 'tree' ? 'active' : ''} type="button" aria-pressed={viewMode === 'tree'} onClick={() => setViewMode('tree')}>文件树</button>
+            <button className={viewMode === 'directory' ? 'active' : ''} type="button" aria-pressed={viewMode === 'directory'} onClick={() => setViewMode('directory')}>目录</button>
+          </div>
+          <button type="button" onClick={onClose} aria-label="关闭文件面板"><Icon name="close" /></button>
+        </div>
       </header>
       <form className="sftp-pathbar" onSubmit={submitPath}>
         <button type="button" disabled={!listing?.parentPath || loading} onClick={() => void browse(listing?.parentPath)} aria-label="上级目录">↑</button>
@@ -245,7 +329,22 @@ export function SftpPanel({ session, visible, onClose, defaultDownloadDirectory 
       </div>
       {error && <div className="sftp-error" role="alert"><ErrorDetails error={error} /><button type="button" onClick={() => setError(undefined)}>关闭</button></div>}
       {dragging && <div className="sftp-drop-target">释放到 <strong>{listing?.path}</strong>，将按队列策略上传</div>}
-      {loading && !listing ? <div className="sftp-loading">正在建立 SFTP 通道…</div> : (
+      {loading && !listing ? <div className="sftp-loading">正在建立 SFTP 通道…</div> : viewMode === 'tree' ? (
+        <div className="sftp-tree" role="tree" aria-label="远端文件树">
+          {treeRootPath && treeListings.get(treeRootPath) ? <TreeDirectory
+            listing={treeListings.get(treeRootPath)!}
+            depth={0}
+            expandedPaths={expandedPaths}
+            loadingPaths={treeLoadingPaths}
+            listings={treeListings}
+            selectedPaths={selectedPaths}
+            onToggle={(entry) => void toggleTreeDirectory(entry)}
+            onFocusDirectory={(entry) => void focusTreeDirectory(entry)}
+            onSelect={chooseTreeEntry}
+            onLoadMore={(target, cursor) => void loadTreeDirectory(target, cursor)}
+          /> : <div className="sftp-empty">此目录为空</div>}
+        </div>
+      ) : (
         <div className="sftp-list" role="listbox" aria-multiselectable="true">
           {listing?.entries.map((entry, index) => (
             <button
@@ -306,6 +405,43 @@ export function SftpPanel({ session, visible, onClose, defaultDownloadDirectory 
       {editor && <RemoteTextEditor sessionId={session.id} file={editor} onChange={setEditor} onClose={() => setEditor(undefined)} onError={(cause) => setError(normalizeCommandError(cause))} />}
     </aside>
   )
+}
+
+interface TreeDirectoryProps {
+  listing: RemoteDirectoryListing
+  depth: number
+  expandedPaths: Set<string>
+  loadingPaths: Set<string>
+  listings: Map<string, RemoteDirectoryListing>
+  selectedPaths: Set<string>
+  onToggle: (entry: RemoteDirectoryEntry) => void
+  onFocusDirectory: (entry: RemoteDirectoryEntry) => void
+  onSelect: (event: MouseEvent, entry: RemoteDirectoryEntry, parent: RemoteDirectoryListing) => void
+  onLoadMore: (path: string, cursor: string) => void
+}
+
+function TreeDirectory(props: TreeDirectoryProps) {
+  return <div role={props.depth === 0 ? 'group' : undefined}>
+    {props.depth === 0 && <div className="sftp-tree-root" title={props.listing.path}><Icon name="folder" /><span>{props.listing.path}</span></div>}
+    {props.listing.entries.map((entry) => {
+      const directory = entry.kind === 'directory'
+      const expanded = directory && props.expandedPaths.has(entry.path)
+      const child = directory ? props.listings.get(entry.path) : undefined
+      return <div key={entry.path} role="treeitem" aria-expanded={directory ? expanded : undefined}>
+        <div className="sftp-tree-row" data-selected={props.selectedPaths.has(entry.path)} style={{ paddingLeft: `${8 + props.depth * 15}px` }}>
+          {directory ? <button className="sftp-tree-toggle" type="button" aria-label={expanded ? `折叠 ${entry.name}` : `展开 ${entry.name}`} onClick={() => props.onToggle(entry)}>{props.loadingPaths.has(entry.path) ? '…' : expanded ? '⌄' : '›'}</button> : <span className="sftp-tree-spacer" />}
+          <button className="sftp-tree-entry" type="button" onClick={(event) => props.onSelect(event, entry, props.listing)} onDoubleClick={() => directory && props.onFocusDirectory(entry)} title={entry.path}>
+            <Icon name={directory ? 'folder' : 'terminal'} />
+            <span>{entry.name}</span>
+            {!directory && <small>{formatSize(entry.size)}</small>}
+          </button>
+        </div>
+        {expanded && child && <TreeDirectory {...props} listing={child} depth={props.depth + 1} />}
+      </div>
+    })}
+    {props.listing.nextCursor && <button className="sftp-tree-load-more" type="button" disabled={props.loadingPaths.has(props.listing.path)} onClick={() => props.onLoadMore(props.listing.path, props.listing.nextCursor!)}>加载更多</button>}
+    {props.listing.entries.length === 0 && <div className="sftp-tree-empty" style={{ paddingLeft: `${28 + props.depth * 15}px` }}>空目录</div>}
+  </div>
 }
 
 function RemoteTextEditor({ sessionId, file, onChange, onClose, onError }: { sessionId: string; file: RemoteTextFile; onChange: (file: RemoteTextFile) => void; onClose: () => void; onError: (cause: unknown) => void }) {

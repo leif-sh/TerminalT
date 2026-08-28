@@ -39,6 +39,7 @@ function App() {
   const [reconnectSessionId, setReconnectSessionId] = useState<string>()
   const [terminalSettings, setTerminalSettings] = useState(readTerminalSettings)
   const [settingsError, setSettingsError] = useState<string>()
+  const [chromeDrawerOpen, setChromeDrawerOpen] = useState(false)
   const {
     sessions,
     error,
@@ -50,6 +51,21 @@ function App() {
     cancelAutoReconnect,
   } = useSessionController(terminalSettings)
   const workspace = useWorkspaceController()
+  const immersiveWorkspace = view === 'connections'
+    && Object.values(workspace.runtime.sessionsByPane).some((sessionId) => sessions.some((session) => session.id === sessionId))
+
+  useEffect(() => {
+    if (!immersiveWorkspace) setChromeDrawerOpen(false)
+  }, [immersiveWorkspace])
+
+  useEffect(() => {
+    if (!chromeDrawerOpen) return
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setChromeDrawerOpen(false)
+    }
+    window.addEventListener('keydown', closeOnEscape)
+    return () => window.removeEventListener('keydown', closeOnEscape)
+  }, [chromeDrawerOpen])
 
   const refreshAssets = async () => {
     try {
@@ -189,7 +205,8 @@ function App() {
   }
 
   return (
-    <main className="app-shell">
+    <main className={`app-shell${immersiveWorkspace ? ' immersive-workspace' : ''}${chromeDrawerOpen ? ' chrome-drawer-open' : ''}`}>
+      {immersiveWorkspace && chromeDrawerOpen && <button className="chrome-drawer-backdrop" type="button" aria-label="关闭导航菜单" onClick={() => setChromeDrawerOpen(false)} />}
       <nav className="primary-nav" aria-label="主导航">
         <div className="brand" aria-label={t('appName')}>
           <span className="brand-mark"><span /><span /><span /></span>
@@ -209,7 +226,7 @@ function App() {
           <button
             className={view === 'tunnels' ? 'nav-item active' : 'nav-item'}
             type="button"
-            onClick={() => setView('tunnels')}
+            onClick={() => { setChromeDrawerOpen(false); setView('tunnels') }}
             aria-current={view === 'tunnels' ? 'page' : undefined}
           >
             <Icon name="tunnel" />
@@ -218,7 +235,7 @@ function App() {
           <button
             className={view === 'settings' ? 'nav-item active' : 'nav-item'}
             type="button"
-            onClick={() => setView('settings')}
+            onClick={() => { setChromeDrawerOpen(false); setView('settings') }}
             aria-current={view === 'settings' ? 'page' : undefined}
           >
             <Icon name="settings" />
@@ -295,6 +312,7 @@ function App() {
               onApplyTemplate={workspace.applyPaneTemplate}
               onReconnectSession={openReconnect}
               onCancelAutoReconnect={cancelAutoReconnect}
+              onOpenNavigation={() => setChromeDrawerOpen(true)}
             />
           </>
         ) : view === 'tunnels' ? (
