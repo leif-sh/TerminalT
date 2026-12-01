@@ -8,6 +8,106 @@ use serde::{Deserialize, Serialize};
 
 use crate::{assets::atomic_write, error::AppError};
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CustomTerminalTheme {
+    pub background: Option<String>,
+    pub foreground: Option<String>,
+    pub cursor: Option<String>,
+    pub selection_background: Option<String>,
+}
+
+impl CustomTerminalTheme {
+    fn validate(&self) -> Result<(), AppError> {
+        for (field, value) in [
+            ("background", &self.background),
+            ("foreground", &self.foreground),
+            ("cursor", &self.cursor),
+            ("selectionBackground", &self.selection_background),
+        ] {
+            if let Some(color) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                if !is_valid_hex_color(color) {
+                    return Err(AppError::validation(format!(
+                        "自定义主题颜色 {field} 格式无效，请使用十六进制颜色"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ShortcutBindings {
+    pub command_palette: String,
+    pub close_pane: String,
+    pub cycle_tab: String,
+    pub split_horizontal: String,
+    pub split_vertical: String,
+    pub focus_prev_pane: String,
+    pub focus_next_pane: String,
+    pub toggle_sftp: String,
+    pub toggle_operations: String,
+}
+
+impl Default for ShortcutBindings {
+    fn default() -> Self {
+        Self {
+            command_palette: "Ctrl+K".to_owned(),
+            close_pane: "Ctrl+Shift+W".to_owned(),
+            cycle_tab: "Ctrl+Tab".to_owned(),
+            split_horizontal: "Ctrl+Shift+E".to_owned(),
+            split_vertical: "Ctrl+Shift+D".to_owned(),
+            focus_prev_pane: "Ctrl+Alt+ArrowLeft".to_owned(),
+            focus_next_pane: "Ctrl+Alt+ArrowRight".to_owned(),
+            toggle_sftp: "Ctrl+Shift+F".to_owned(),
+            toggle_operations: "Ctrl+Shift+O".to_owned(),
+        }
+    }
+}
+
+impl ShortcutBindings {
+    fn validate(&self) -> Result<(), AppError> {
+        let entries = [
+            ("commandPalette", &self.command_palette),
+            ("closePane", &self.close_pane),
+            ("cycleTab", &self.cycle_tab),
+            ("splitHorizontal", &self.split_horizontal),
+            ("splitVertical", &self.split_vertical),
+            ("focusPrevPane", &self.focus_prev_pane),
+            ("focusNextPane", &self.focus_next_pane),
+            ("toggleSftp", &self.toggle_sftp),
+            ("toggleOperations", &self.toggle_operations),
+        ];
+        let mut seen = std::collections::HashMap::new();
+        for (action, raw) in entries {
+            let canonical = canonicalize_shortcut(raw).ok_or_else(|| {
+                AppError::shortcut(
+                    "SHORTCUT-INVALID",
+                    "快捷键格式无效，需包含 Ctrl 或 Alt 修饰键及主键位",
+                    format!("invalid shortcut for {action}"),
+                )
+            })?;
+            if is_reserved_shell_shortcut(&canonical) {
+                return Err(AppError::shortcut(
+                    "SHORTCUT-RESERVED-KEY",
+                    format!("快捷键 {canonical} 为终端常用控制键，不能绑定为工作区快捷键"),
+                    format!("reserved shell shortcut {canonical} on {action}"),
+                ));
+            }
+            if let Some(previous) = seen.insert(canonical.clone(), action) {
+                return Err(AppError::shortcut(
+                    "SHORTCUT-CONFLICT",
+                    format!("快捷键 {canonical} 存在冲突，请为不同操作分配唯一快捷键"),
+                    format!("shortcut conflict {canonical} between {previous} and {action}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
@@ -19,6 +119,12 @@ pub struct AppSettings {
     pub cursor_style: String,
     pub cursor_blink: bool,
     pub scrollback: u32,
+    pub copy_on_select: bool,
+    pub right_click_action: String,
+    pub middle_click_paste: bool,
+    pub custom_theme: Option<CustomTerminalTheme>,
+    pub terminal_priority_shortcuts: bool,
+    pub shortcuts: ShortcutBindings,
     pub confirm_close_session: bool,
     pub connection_timeout_seconds: u64,
     pub keepalive_enabled: bool,
@@ -35,7 +141,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            schema_version: 2,
+            schema_version: 3,
             font_family: "JetBrains Mono, Cascadia Code, Consolas, monospace".to_owned(),
             font_size: 14,
             line_height: 1.2,
@@ -43,6 +149,12 @@ impl Default for AppSettings {
             cursor_style: "bar".to_owned(),
             cursor_blink: true,
             scrollback: 10_000,
+            copy_on_select: false,
+            right_click_action: "menu".to_owned(),
+            middle_click_paste: true,
+            custom_theme: None,
+            terminal_priority_shortcuts: true,
+            shortcuts: ShortcutBindings::default(),
             confirm_close_session: true,
             connection_timeout_seconds: 15,
             keepalive_enabled: true,
@@ -60,7 +172,7 @@ impl Default for AppSettings {
 
 impl AppSettings {
     fn validate(&self) -> Result<(), AppError> {
-        if self.schema_version != 2 {
+        if self.schema_version != 3 {
             return Err(AppError::validation("设置文件版本不受支持"));
         }
         if self.font_family.trim().is_empty() || self.font_family.chars().count() > 256 {
@@ -72,7 +184,10 @@ impl AppSettings {
         if !(1.0..=2.0).contains(&self.line_height) {
             return Err(AppError::validation("行高必须为 1.0～2.0"));
         }
-        if !matches!(self.theme.as_str(), "dark" | "light") {
+        if !matches!(
+            self.theme.as_str(),
+            "dark" | "light" | "tokyo-night" | "one-dark" | "solarized-dark" | "dracula"
+        ) {
             return Err(AppError::validation("终端主题无效"));
         }
         if !matches!(self.cursor_style.as_str(), "block" | "bar" | "underline") {
@@ -81,6 +196,13 @@ impl AppSettings {
         if !(1_000..=100_000).contains(&self.scrollback) {
             return Err(AppError::validation("滚动缓冲必须为 1,000～100,000 行"));
         }
+        if !matches!(self.right_click_action.as_str(), "menu" | "paste") {
+            return Err(AppError::validation("右键交互动作无效"));
+        }
+        if let Some(custom_theme) = &self.custom_theme {
+            custom_theme.validate()?;
+        }
+        self.shortcuts.validate()?;
         if !(5..=60).contains(&self.connection_timeout_seconds) {
             return Err(AppError::validation("连接超时必须为 5～60 秒"));
         }
@@ -129,8 +251,13 @@ impl SettingsStore {
                 .map_err(|error| AppError::asset_storage("无法读取设置", error.to_string()))?;
             let mut settings = serde_json::from_slice::<AppSettings>(&bytes)
                 .map_err(|error| AppError::asset_storage("设置文件已损坏", error.to_string()))?;
-            if settings.schema_version == 1 {
-                let backup = self.path.with_extension("json.v1.bak");
+            if matches!(settings.schema_version, 1 | 2) {
+                let ext = if settings.schema_version == 1 {
+                    "json.v1.bak"
+                } else {
+                    "json.v2.bak"
+                };
+                let backup = self.path.with_extension(ext);
                 if !backup.exists() {
                     atomic_write(&backup, &bytes).map_err(|error| {
                         AppError::update(
@@ -141,7 +268,7 @@ impl SettingsStore {
                         )
                     })?;
                 }
-                settings.schema_version = 2;
+                settings.schema_version = 3;
                 let migrated = serde_json::to_vec_pretty(&settings).map_err(|error| {
                     AppError::update(
                         "UPDATE-MIGRATION-FAILED",
@@ -216,11 +343,105 @@ fn writable_directory(path: &Path) -> bool {
     }
 }
 
+fn is_valid_hex_color(value: &str) -> bool {
+    let Some(hex) = value.strip_prefix('#') else {
+        return false;
+    };
+    matches!(hex.len(), 3 | 6 | 8) && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn canonicalize_shortcut(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 40 {
+        return None;
+    }
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut main_key: Option<String> = None;
+    for part in trimmed.split('+') {
+        let token = part.trim();
+        if token.is_empty() {
+            return None;
+        }
+        if token.eq_ignore_ascii_case("ctrl") || token.eq_ignore_ascii_case("control") {
+            ctrl = true;
+        } else if token.eq_ignore_ascii_case("alt") {
+            alt = true;
+        } else if token.eq_ignore_ascii_case("shift") {
+            shift = true;
+        } else if main_key.is_some() {
+            return None;
+        } else {
+            main_key = Some(normalize_key_name(token)?);
+        }
+    }
+    if (!ctrl && !alt) || main_key.is_none() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if ctrl {
+        parts.push("Ctrl".to_owned());
+    }
+    if alt {
+        parts.push("Alt".to_owned());
+    }
+    if shift {
+        parts.push("Shift".to_owned());
+    }
+    parts.push(main_key?);
+    Some(parts.join("+"))
+}
+
+fn normalize_key_name(token: &str) -> Option<String> {
+    let lower = token.to_ascii_lowercase();
+    let normalized = match lower.as_str() {
+        "tab" => "Tab".to_owned(),
+        "enter" | "return" => "Enter".to_owned(),
+        "escape" | "esc" => "Escape".to_owned(),
+        "space" => "Space".to_owned(),
+        "arrowup" | "up" => "ArrowUp".to_owned(),
+        "arrowdown" | "down" => "ArrowDown".to_owned(),
+        "arrowleft" | "left" => "ArrowLeft".to_owned(),
+        "arrowright" | "right" => "ArrowRight".to_owned(),
+        "backspace" => "Backspace".to_owned(),
+        "delete" | "del" => "Delete".to_owned(),
+        "insert" | "ins" => "Insert".to_owned(),
+        "home" => "Home".to_owned(),
+        "end" => "End".to_owned(),
+        "pageup" => "PageUp".to_owned(),
+        "pagedown" => "PageDown".to_owned(),
+        _ if lower.starts_with('f')
+            && lower[1..]
+                .parse::<u8>()
+                .is_ok_and(|n| (1..=12).contains(&n)) =>
+        {
+            lower.to_ascii_uppercase()
+        }
+        _ if token.chars().count() == 1 => {
+            let ch = token.chars().next()?;
+            if ch.is_control() || ch.is_whitespace() {
+                return None;
+            }
+            ch.to_ascii_uppercase().to_string()
+        }
+        _ => return None,
+    };
+    Some(normalized)
+}
+
+fn is_reserved_shell_shortcut(canonical: &str) -> bool {
+    matches!(
+        canonical,
+        "Ctrl+C" | "Ctrl+D" | "Ctrl+Z" | "Ctrl+W" | "Ctrl+L" | "Ctrl+R"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
 
-    use super::{AppSettings, SettingsStore};
+    use super::{AppSettings, CustomTerminalTheme, SettingsStore, ShortcutBindings};
     #[test]
     fn validates_boundaries() {
         let mut settings = AppSettings {
@@ -258,11 +479,83 @@ mod tests {
             .load(directory.path())
             .unwrap();
 
-        assert_eq!(loaded.schema_version, 2);
+        assert_eq!(loaded.schema_version, 3);
         assert!(loaded.check_updates_on_startup);
+        assert!(loaded.terminal_priority_shortcuts);
+        assert_eq!(loaded.shortcuts.close_pane, "Ctrl+Shift+W");
         let backup: serde_json::Value =
             serde_json::from_slice(&fs::read(path.with_extension("json.v1.bak")).unwrap()).unwrap();
         assert_eq!(backup["schemaVersion"], 1);
+    }
+
+    #[test]
+    fn migrates_schema_two_after_preserving_the_original() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let v2 = serde_json::json!({
+            "schemaVersion": 2,
+            "fontFamily": "Cascadia Code",
+            "fontSize": 15,
+            "lineHeight": 1.3,
+            "theme": "light",
+            "cursorStyle": "block",
+            "cursorBlink": false,
+            "scrollback": 20000,
+            "confirmCloseSession": true,
+            "connectionTimeoutSeconds": 20,
+            "keepaliveEnabled": true,
+            "keepaliveSeconds": 30,
+            "autoReconnectEnabled": false,
+            "autoReconnectMaxAttempts": 3,
+            "autoReconnectBaseDelaySeconds": 2,
+            "defaultDownloadDirectory": directory.path(),
+            "checkUpdatesOnStartup": true
+        });
+        fs::write(&path, serde_json::to_vec_pretty(&v2).unwrap()).unwrap();
+
+        let loaded = SettingsStore::new(path.clone())
+            .load(directory.path())
+            .unwrap();
+
+        assert_eq!(loaded.schema_version, 3);
+        assert_eq!(loaded.theme, "light");
+        assert_eq!(loaded.right_click_action, "menu");
+        assert!(loaded.middle_click_paste);
+        assert_eq!(loaded.shortcuts, ShortcutBindings::default());
+        let backup: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.with_extension("json.v2.bak")).unwrap()).unwrap();
+        assert_eq!(backup["schemaVersion"], 2);
+    }
+
+    #[test]
+    fn validates_themes_custom_colors_and_shortcuts() {
+        let mut settings = AppSettings {
+            theme: "tokyo-night".to_owned(),
+            custom_theme: Some(CustomTerminalTheme {
+                background: Some("#101824".to_owned()),
+                foreground: Some("#e5eefc".to_owned()),
+                cursor: None,
+                selection_background: Some("#2458a866".to_owned()),
+            }),
+            ..AppSettings::default()
+        };
+        assert!(settings.validate().is_ok());
+
+        settings.custom_theme.as_mut().unwrap().background = Some("red".to_owned());
+        assert!(settings.validate().is_err());
+        settings.custom_theme = None;
+
+        settings.shortcuts.close_pane = "Ctrl+W".to_owned();
+        assert_eq!(
+            settings.validate().unwrap_err().code,
+            "SHORTCUT-RESERVED-KEY"
+        );
+
+        settings.shortcuts.close_pane = "Ctrl+K".to_owned();
+        assert_eq!(settings.validate().unwrap_err().code, "SHORTCUT-CONFLICT");
+
+        settings.shortcuts.close_pane = "W".to_owned();
+        assert_eq!(settings.validate().unwrap_err().code, "SHORTCUT-INVALID");
     }
 
     #[test]

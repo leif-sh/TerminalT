@@ -97,6 +97,14 @@ impl AppError {
         Self::new("CONNECTION-INVALID", "validation", message, None, false)
     }
 
+    pub fn shortcut(
+        code: &'static str,
+        message: impl Into<String>,
+        details: impl Into<String>,
+    ) -> Self {
+        Self::new(code, "validation", message, Some(details.into()), false)
+    }
+
     pub fn ssh(
         code: &'static str,
         message: impl Into<String>,

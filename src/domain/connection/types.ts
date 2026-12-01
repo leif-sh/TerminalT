@@ -26,6 +26,14 @@ export interface AgentIdentityInfo {
 }
 
 export type ProxyType = 'http' | 'socks5'
+export type EnvironmentTag = 'prod' | 'staging' | 'dev' | 'test'
+
+export const ENVIRONMENT_TAG_META: Record<EnvironmentTag, { label: string; shortLabel: string; color: string }> = {
+  prod: { label: '生产环境', shortLabel: '生产', color: '#fb7185' },
+  staging: { label: '预发环境', shortLabel: '预发', color: '#fbbf24' },
+  dev: { label: '开发环境', shortLabel: '开发', color: '#32d7a8' },
+  test: { label: '测试环境', shortLabel: '测试', color: '#5f8cff' },
+}
 
 export interface ProxyRequest {
   proxyType: ProxyType
@@ -55,6 +63,7 @@ export interface ConnectionDraft {
   privateKeyPassphrase: string
   agentKeyFingerprint: string
   timeoutSeconds: number
+  environmentTag?: EnvironmentTag
   groupId: string
   note: string
   rememberCredential: boolean
@@ -103,6 +112,7 @@ export interface ConnectionProfile {
   agentKeyFingerprint?: string
   proxy?: ProxyProfile
   jumpHostIds?: string[]
+  environmentTag?: EnvironmentTag
   groupId: string
   note?: string
   timeoutSeconds: number
@@ -155,6 +165,7 @@ export interface SaveConnectionRequest {
   agentKeyFingerprint?: string
   proxy?: ProxyRequest & { rememberCredential: boolean }
   jumpHostIds: string[]
+  environmentTag?: EnvironmentTag
   groupId: string
   note?: string
   timeoutSeconds: number
@@ -215,6 +226,7 @@ export const initialConnectionDraft: ConnectionDraft = {
   privateKeyPassphrase: '',
   agentKeyFingerprint: '',
   timeoutSeconds: 15,
+  environmentTag: undefined,
   groupId: 'default',
   note: '',
   rememberCredential: false,
@@ -303,6 +315,7 @@ export function draftFromProfile(profile: ConnectionProfile): ConnectionDraft {
     proxyUsername: profile.proxy?.username ?? '',
     rememberProxyCredential: Boolean(profile.proxy?.credentialRef),
     jumpHostIds: profile.jumpHostIds ?? [],
+    environmentTag: profile.environmentTag,
   }
 }
 
@@ -331,6 +344,7 @@ export function toSaveConnectionRequest(draft: ConnectionDraft): SaveConnectionR
       rememberCredential: draft.rememberProxyCredential,
     } : undefined,
     jumpHostIds: draft.jumpHostIds,
+    environmentTag: draft.environmentTag,
     groupId: draft.groupId,
     note: draft.note.trim() || undefined,
     timeoutSeconds: draft.timeoutSeconds,

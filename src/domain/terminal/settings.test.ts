@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { defaultTerminalSettings, normalizeTerminalSettings } from './settings'
+import { defaultTerminalSettings, normalizeTerminalSettings, resolveTerminalTheme } from './settings'
 
 describe('terminal settings', () => {
   it('uses safe defaults for invalid persisted data', () => {
@@ -42,5 +42,26 @@ describe('terminal settings', () => {
       connectionTimeoutSeconds: 60,
       defaultDownloadDirectory: 'D:\\Downloads',
     })
+  })
+
+  it('upgrades v2 settings and resolves custom theme overrides', () => {
+    const normalized = normalizeTerminalSettings({
+      schemaVersion: 2,
+      theme: 'dracula',
+      copyOnSelect: true,
+      rightClickAction: 'paste',
+      customTheme: { background: '#112233', foreground: 'invalid' },
+    })
+    expect(normalized).toMatchObject({
+      schemaVersion: 3,
+      theme: 'dracula',
+      copyOnSelect: true,
+      rightClickAction: 'paste',
+      middleClickPaste: true,
+      terminalPriorityShortcuts: true,
+      customTheme: { background: '#112233' },
+    })
+    expect(resolveTerminalTheme(normalized).background).toBe('#112233')
+    expect(resolveTerminalTheme(normalized).foreground).toBe('#f8f8f2')
   })
 })

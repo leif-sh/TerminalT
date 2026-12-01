@@ -211,6 +211,7 @@ impl AssetStore {
                 credential_ref: proxy_credential_ref.clone(),
             }),
             jump_host_ids: request.jump_host_ids,
+            environment_tag: normalize_environment_tag(request.environment_tag.as_deref()),
             group_id: request.group_id,
             note: request
                 .note
@@ -910,6 +911,7 @@ fn validate_imported_connection(connection: &ConnectionProfile) -> Result<(), Ap
         || connection.username.trim().is_empty()
         || connection.username.chars().count() > 128
         || !(5..=60).contains(&connection.timeout_seconds)
+        || !is_valid_environment_tag(connection.environment_tag.as_deref())
     {
         return Err(AppError::validation(format!(
             "导入连接“{}”的字段无效",
@@ -920,6 +922,9 @@ fn validate_imported_connection(connection: &ConnectionProfile) -> Result<(), Ap
 }
 
 fn validate_connection(request: &SaveConnectionRequest) -> Result<(), AppError> {
+    if !is_valid_environment_tag(request.environment_tag.as_deref()) {
+        return Err(AppError::validation("连接环境标识无效"));
+    }
     if request.name.trim().is_empty() || request.name.trim().chars().count() > 64 {
         return Err(AppError::validation("连接名称长度必须为 1～64 个字符"));
     }
@@ -1254,6 +1259,20 @@ pub(crate) fn atomic_write(destination: &Path, bytes: &[u8]) -> Result<(), AppEr
     replace_atomically(&temporary, destination)
 }
 
+fn normalize_environment_tag(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn is_valid_environment_tag(value: Option<&str>) -> bool {
+    match value.map(str::trim).filter(|value| !value.is_empty()) {
+        None => true,
+        Some(tag) => matches!(tag, "prod" | "staging" | "dev" | "test"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{collections::HashMap, sync::Mutex};
@@ -1328,6 +1347,7 @@ mod tests {
             agent_key_fingerprint: None,
             proxy: None,
             jump_host_ids: Vec::new(),
+            environment_tag: None,
             group_id: group_id.to_owned(),
             note: Some("primary server".to_owned()),
             timeout_seconds: 15,
@@ -1592,6 +1612,39 @@ mod tests {
         assert!(store.delete_connection(&connection.id).is_err());
         store.delete_tunnel(&saved.id).unwrap();
         store.delete_connection(&connection.id).unwrap();
+    }
+
+    #[test]
+    fn environment_tags_validate_and_round_trip_through_export_import() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("connections.json");
+        let export_path = directory.path().join("export.json");
+        let store = AssetStore::new(path, std::sync::Arc::new(MemoryVault::default()));
+
+        let mut invalid = request(DEFAULT_GROUP_ID);
+        invalid.environment_tag = Some("unknown".to_owned());
+        assert!(store.save_connection(invalid).is_err());
+
+        let mut prod = request(DEFAULT_GROUP_ID);
+        prod.environment_tag = Some("prod".to_owned());
+        let saved = store.save_connection(prod).unwrap();
+        assert_eq!(saved.environment_tag.as_deref(), Some("prod"));
+
+        let copied = store.copy_connection(&saved.id).unwrap();
+        assert_eq!(copied.environment_tag.as_deref(), Some("prod"));
+
+        store.export_to(&export_path).unwrap();
+        let imported_store = AssetStore::new(
+            directory.path().join("imported.json"),
+            std::sync::Arc::new(MemoryVault::default()),
+        );
+        imported_store.import_from(&export_path).unwrap();
+        assert_eq!(
+            imported_store.snapshot().unwrap().connections[0]
+                .environment_tag
+                .as_deref(),
+            Some("prod")
+        );
     }
 }
 

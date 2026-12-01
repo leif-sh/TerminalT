@@ -95,6 +95,14 @@ export async function healthCheck(): Promise<HealthResponse> {
   return invoke<HealthResponse>('health_check')
 }
 
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    window.open(url, '_blank', 'noopener,noreferrer')
+    return
+  }
+  await invoke('open_external_url', { url })
+}
+
 export async function loadSettings(): Promise<TerminalSettings> {
   if (!isTauriRuntime()) return JSON.parse(localStorage.getItem('terminalt-terminal-settings-v1') ?? 'null') as TerminalSettings
   return invoke<TerminalSettings>('load_settings')
@@ -173,6 +181,7 @@ export async function saveConnectionProfile(request: SaveConnectionRequest): Pro
         credentialRef: request.proxy.rememberCredential ? `TerminalT/preview/${request.id ?? 'new'}/proxy` : undefined,
       } : undefined,
       jumpHostIds: request.jumpHostIds,
+      environmentTag: request.environmentTag,
       timeoutSeconds: request.timeoutSeconds, lastConnectedAt: existing?.lastConnectedAt,
       createdAt: existing?.createdAt ?? now, updatedAt: now,
     }

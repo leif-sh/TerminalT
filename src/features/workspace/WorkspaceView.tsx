@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { Icon } from '../../components/Icon'
-import type { ConnectionAssetSnapshot } from '../../domain/connection/types'
+import { ENVIRONMENT_TAG_META, type ConnectionAssetSnapshot } from '../../domain/connection/types'
 import { leafNodes, type PaneNode, type RestorableSessionRef, type WorkspaceTab } from '../../domain/workspace/types'
 import type { TerminalSettings } from '../../domain/terminal/settings'
 import type { ManagedSession } from '../sessions/useSessionController'
@@ -34,17 +34,24 @@ interface WorkspaceViewProps {
   onReconnectSession: (sessionId: string) => void
   onCancelAutoReconnect: (sessionId: string) => void
   onOpenNavigation: () => void
+  operationsOpen: boolean
+  onToggleOperations: () => void
+  onCloseOperations: () => void
+  sftpToggleSignal?: number
 }
 
 export function WorkspaceView(props: WorkspaceViewProps) {
   const [sftpPanes, setSftpPanes] = useState<Set<string>>(() => new Set())
   const seenSessionsByPane = useRef<Record<string, string>>({})
   const [draggedTabId, setDraggedTabId] = useState<string>()
-  const [operationsOpen, setOperationsOpen] = useState(false)
+  const lastSftpSignal = useRef(props.sftpToggleSignal ?? 0)
   const activeTab = props.tabs.find((tab) => tab.id === props.activeTabId) ?? props.tabs[0]
   const activeSessionId = activeTab ? props.sessionsByPane[activeTab.activePaneId] : undefined
   const activeSession = props.sessions.find((session) => session.id === activeSessionId)
   const activeLeaf = activeTab ? leafNodes(activeTab.root).find((leaf) => leaf.id === activeTab.activePaneId) : undefined
+  const activeProfile = activeLeaf?.sessionRef
+    ? props.assets?.connections.find((candidate) => candidate.id === activeLeaf.sessionRef?.connectionId)
+    : undefined
 
   useEffect(() => {
     const newlyAttached = newlyAttachedSftpPanes(seenSessionsByPane.current, props.sessionsByPane)
@@ -53,6 +60,18 @@ export function WorkspaceView(props: WorkspaceViewProps) {
       setSftpPanes((current) => new Set([...current, ...newlyAttached]))
     }
   }, [props.sessionsByPane])
+
+  useEffect(() => {
+    const signal = props.sftpToggleSignal ?? 0
+    if (signal === lastSftpSignal.current) return
+    lastSftpSignal.current = signal
+    if (!activeSessionId || !activeTab) return
+    setSftpPanes((current) => {
+      const next = new Set(current)
+      if (next.has(activeTab.activePaneId)) next.delete(activeTab.activePaneId); else next.add(activeTab.activePaneId)
+      return next
+    })
+  }, [props.sftpToggleSignal, activeSessionId, activeTab])
 
   const toggleSftp = () => {
     if (!activeSessionId || !activeTab) return
@@ -69,7 +88,15 @@ export function WorkspaceView(props: WorkspaceViewProps) {
         <div className="workspace-heading">
           <button className="workspace-menu-button" type="button" aria-label="打开应用菜单" title="打开应用菜单" onClick={props.onOpenNavigation}><Icon name="menu" /></button>
           <div>
-            <span className="workspace-context">{activeSession?.title ?? activeTab?.title ?? '终端工作区'}</span>
+            <span className="workspace-context">
+              {activeSession?.title ?? activeTab?.title ?? '终端工作区'}
+              {activeProfile?.environmentTag && (
+                <span className={`env-badge env-${activeProfile.environmentTag}`}>
+                  <i aria-hidden="true" />
+                  {ENVIRONMENT_TAG_META[activeProfile.environmentTag].shortLabel}
+                </span>
+              )}
+            </span>
             <span className="workspace-state"><span className={`status-dot ${activeSession?.status === 'connected' ? 'online' : ''}`} />{activeSession ? statusLabel(activeSession) : activeLeaf?.sessionRef ? '等待恢复连接' : '等待会话'}</span>
           </div>
         </div>
@@ -79,10 +106,10 @@ export function WorkspaceView(props: WorkspaceViewProps) {
             <button type="button" onClick={() => props.onApplyTemplate(2)} title="双窗格">2</button>
             <button type="button" onClick={() => props.onApplyTemplate(4)} title="四窗格">4</button>
           </div>
-          <button className="toolbar-button" type="button" disabled={!activeTab} onClick={() => props.onSplit('horizontal')} title="向右拆分 (Ctrl+Shift+E)"><span className="split-glyph">▥</span>向右拆分</button>
-          <button className="toolbar-button" type="button" disabled={!activeTab} onClick={() => props.onSplit('vertical')} title="向下拆分 (Ctrl+Shift+D)"><span className="split-glyph">▤</span>向下拆分</button>
-          <button className={activeTab && sftpPanes.has(activeTab.activePaneId) ? 'toolbar-button active' : 'toolbar-button'} type="button" disabled={!activeSessionId} onClick={toggleSftp}><Icon name="folder" />文件</button>
-          <button className={operationsOpen ? 'toolbar-button active' : 'toolbar-button'} type="button" onClick={() => setOperationsOpen((value) => !value)}><Icon name="server" />运维</button>
+          <button className="toolbar-button" type="button" disabled={!activeTab} onClick={() => props.onSplit('horizontal')} title={`向右拆分 (${props.settings.shortcuts.splitHorizontal})`}><span className="split-glyph">▥</span>向右拆分</button>
+          <button className="toolbar-button" type="button" disabled={!activeTab} onClick={() => props.onSplit('vertical')} title={`向下拆分 (${props.settings.shortcuts.splitVertical})`}><span className="split-glyph">▤</span>向下拆分</button>
+          <button className={activeTab && sftpPanes.has(activeTab.activePaneId) ? 'toolbar-button active' : 'toolbar-button'} type="button" disabled={!activeSessionId} onClick={toggleSftp} title={`切换文件面板 (${props.settings.shortcuts.toggleSftp})`}><Icon name="folder" />文件</button>
+          <button className={props.operationsOpen ? 'toolbar-button active' : 'toolbar-button'} type="button" onClick={props.onToggleOperations} title={`切换运维面板 (${props.settings.shortcuts.toggleOperations})`}><Icon name="server" />运维</button>
           <button className="primary-button" type="button" onClick={props.onNewConnection}><Icon name="plus" />新建连接</button>
         </div>
       </header>
@@ -90,12 +117,16 @@ export function WorkspaceView(props: WorkspaceViewProps) {
       <div className="workspace-tabbar">
         <div className="session-tabs" role="tablist" aria-label="工作区标签">
           {props.tabs.map((tab) => {
-            const sessionIds = leafNodes(tab.root).map((leaf) => props.sessionsByPane[leaf.id]).filter(Boolean)
+            const leaves = leafNodes(tab.root)
+            const sessionIds = leaves.map((leaf) => props.sessionsByPane[leaf.id]).filter(Boolean)
             const online = sessionIds.some((id) => props.sessions.find((session) => session.id === id)?.status === 'connected')
+            const tabEnv = leaves
+              .map((leaf) => props.assets?.connections.find((candidate) => candidate.id === leaf.sessionRef?.connectionId)?.environmentTag)
+              .find(Boolean)
             return (
-              <div key={tab.id} draggable className={tab.id === activeTab?.id ? 'session-tab active' : 'session-tab'} role="tab" aria-selected={tab.id === activeTab?.id}
+              <div key={tab.id} draggable className={`${tab.id === activeTab?.id ? 'session-tab active' : 'session-tab'}${tabEnv ? ` env-border-${tabEnv}` : ''}`} role="tab" aria-selected={tab.id === activeTab?.id}
                 onDragStart={() => setDraggedTabId(tab.id)} onDragOver={(event) => event.preventDefault()} onDrop={() => { if (draggedTabId) props.onReorderTab(draggedTabId, tab.id); setDraggedTabId(undefined) }}>
-                <button className="tab-activate" type="button" onClick={() => props.onActivateTab(tab.id)}><span className={`status-dot ${online ? 'online' : ''}`} /><span>{tab.title}</span>{leafNodes(tab.root).length > 1 && <small>{leafNodes(tab.root).length}</small>}</button>
+                <button className="tab-activate" type="button" onClick={() => props.onActivateTab(tab.id)}><span className={`status-dot ${online ? 'online' : ''}`} /><span>{tab.title}</span>{tabEnv && <span className={`env-badge env-${tabEnv}`}><i aria-hidden="true" />{ENVIRONMENT_TAG_META[tabEnv].shortLabel}</span>}{leaves.length > 1 && <small>{leaves.length}</small>}</button>
                 <button className="tab-close" type="button" aria-label="关闭标签" onClick={(event) => { event.stopPropagation(); props.onCloseTab(tab.id) }}><Icon name="close" /></button>
               </div>
             )
@@ -123,7 +154,7 @@ export function WorkspaceView(props: WorkspaceViewProps) {
         ))}
       </div>
       <footer className="workspace-footer"><span><Icon name="shield" />布局仅保存连接入口，不保存终端内容或秘密</span><span>{activeTab ? `${leafNodes(activeTab.root).length}/10 窗格` : 'IPC v1'}</span></footer>
-      {operationsOpen && <OperationsPanel sessions={props.sessions} activeSessionId={activeSessionId} onClose={() => setOperationsOpen(false)} />}
+      {props.operationsOpen && <OperationsPanel sessions={props.sessions} activeSessionId={activeSessionId} onClose={props.onCloseOperations} />}
     </section>
   )
 }
@@ -142,12 +173,12 @@ function PaneTree(props: PaneTreeProps) {
     const profile = node.sessionRef ? props.assets?.connections.find((candidate) => candidate.id === node.sessionRef?.connectionId) : undefined
     const active = node.id === props.activePaneId && props.tab.id === props.activeTabId
     return (
-      <section className={active ? 'workspace-pane active' : 'workspace-pane'} onPointerDown={() => props.onActivatePane(props.tab.id, node.id)} aria-label={`终端窗格 ${node.id}`}>
+      <section className={`${active ? 'workspace-pane active' : 'workspace-pane'}${profile?.environmentTag ? ` env-border-${profile.environmentTag}` : ''}`} onPointerDown={() => props.onActivatePane(props.tab.id, node.id)} aria-label={`终端窗格 ${node.id}`}>
         <header className="pane-header">
-          <span><span className={`status-dot ${session?.status === 'connected' ? 'online' : ''}`} />{session?.title ?? node.sessionRef?.title ?? profile?.name ?? '空窗格'}</span>
+          <span><span className={`status-dot ${session?.status === 'connected' ? 'online' : ''}`} />{session?.title ?? node.sessionRef?.title ?? profile?.name ?? '空窗格'}{profile?.environmentTag && <span className={`env-badge env-${profile.environmentTag}`}><i aria-hidden="true" />{ENVIRONMENT_TAG_META[profile.environmentTag].shortLabel}</span>}</span>
           <div>
             {node.sessionRef && <button type="button" title="使用同一连接新建标签" onClick={() => props.onDuplicateConnection(node.sessionRef!)}>＋标签</button>}
-            <button type="button" title="关闭窗格 (Ctrl+W)" onClick={() => props.onClosePane(props.tab.id, node.id)}><Icon name="close" /></button>
+            <button type="button" title={`关闭窗格 (${props.settings.shortcuts.closePane})`} onClick={() => props.onClosePane(props.tab.id, node.id)}><Icon name="close" /></button>
           </div>
         </header>
         <div className="pane-content">

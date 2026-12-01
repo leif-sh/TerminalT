@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { useDialog } from '../../components/dialogContext'
 import type { TerminalSettings } from '../../domain/terminal/settings'
 import {
   UpdateSession,
@@ -16,6 +17,7 @@ interface UpdateSettingsProps {
 }
 
 export function UpdateSettings({ currentVersion, settings, onChange }: UpdateSettingsProps) {
+  const dialog = useDialog()
   const sessionRef = useRef(new UpdateSession())
   const [state, setState] = useState<UpdateState>('idle')
   const [candidate, setCandidate] = useState<UpdateCandidate>()
@@ -72,7 +74,7 @@ export function UpdateSettings({ currentVersion, settings, onChange }: UpdateSet
     const impact = active > 0
       ? `当前有 ${summary.sessions} 个会话、${summary.transfers} 个传输、${summary.tunnels} 个隧道，将在安装前有界关闭。`
       : '应用将退出并由安装器完成更新。'
-    if (!window.confirm(`安装 TerminalT ${candidate.version}？\n\n${impact}\n\n当前版本和用户数据在安装失败时保持不变。`)) return
+    if (!await dialog.confirm({ title: `安装 TerminalT ${candidate.version}`, message: `${impact}\n\n当前版本和用户数据在安装失败时保持不变。`, confirmLabel: '立即安装' })) return
     setState('installing')
     setError(undefined)
     try {

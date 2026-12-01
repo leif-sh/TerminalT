@@ -367,6 +367,8 @@ pub struct ConnectionProfile {
     pub proxy: Option<ProxyProfile>,
     #[serde(default)]
     pub jump_host_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_tag: Option<String>,
     pub group_id: String,
     pub note: Option<String>,
     pub timeout_seconds: u64,
@@ -391,6 +393,8 @@ pub struct SaveConnectionRequest {
     pub proxy: Option<SaveProxyRequest>,
     #[serde(default)]
     pub jump_host_ids: Vec<String>,
+    #[serde(default)]
+    pub environment_tag: Option<String>,
     pub group_id: String,
     pub note: Option<String>,
     pub timeout_seconds: u64,

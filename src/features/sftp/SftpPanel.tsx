@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type
 import { open } from '@tauri-apps/plugin-dialog'
 import { Icon } from '../../components/Icon'
 import { ErrorDetails } from '../../components/ErrorDetails'
+import { useDialog } from '../../components/dialogContext'
 import type { RemoteDirectoryEntry, RemoteDirectoryListing, TransferConflictPolicy, TransferTask } from '../../domain/sftp/types'
 import type { SessionState } from '../../domain/session/types'
 import { cancelTransfer, changeRemotePermissions, clearCompletedTransfers, createRemoteDirectory, deleteRemoteEntries, listenToTransferProgress, listRemoteDirectory, listTransferTasks, normalizeCommandError, readRemoteText, renameRemoteEntry, saveRemoteText, startTransfer, type AppCommandError } from '../../lib/ipc'
@@ -445,10 +446,11 @@ function TreeDirectory(props: TreeDirectoryProps) {
 }
 
 function RemoteTextEditor({ sessionId, file, onChange, onClose, onError }: { sessionId: string; file: RemoteTextFile; onChange: (file: RemoteTextFile) => void; onClose: () => void; onError: (cause: unknown) => void }) {
+  const dialog = useDialog()
   const [content, setContent] = useState(file.content); const [saving, setSaving] = useState(false); const dirty = content !== file.content
-  const save = async (overwrite = false) => { setSaving(true); try { const saved = await saveRemoteText(sessionId, { ...file, content }, overwrite); onChange(saved); setContent(saved.content) } catch (cause) { const error = normalizeCommandError(cause); if (error.code === 'REMOTE-EDIT-CONFLICT' && window.confirm('远端文件已变化。确认覆盖远端版本？')) { await save(true); return } onError(cause) } finally { setSaving(false) } }
-  const close = () => { if (!dirty || window.confirm('放弃未保存的远程编辑内容？')) onClose() }
-  return <div className="remote-editor-backdrop"><section className="remote-editor" role="dialog" aria-modal="true"><header><div><span className="eyebrow">REMOTE UTF-8 EDITOR</span><strong>{file.path}</strong><small>{file.size} B · {file.permissionMode?.toString(8) ?? '---'} · {file.modifiedAt ? new Date(file.modifiedAt).toLocaleString() : '—'}</small></div><button onClick={close}>×</button></header><textarea value={content} onChange={(event) => setContent(event.target.value)} spellCheck={false} /><footer><span>{dirty ? '● 未保存' : '已保存'} · UTF-8 · 最大 1 MiB</span><button onClick={close}>关闭</button><button disabled={!dirty || saving} onClick={() => void save()}>{saving ? '保存中…' : '原子保存'}</button></footer></section></div>
+  const save = async (overwrite = false) => { setSaving(true); try { const saved = await saveRemoteText(sessionId, { ...file, content }, overwrite); onChange(saved); setContent(saved.content) } catch (cause) { const error = normalizeCommandError(cause); if (error.code === 'REMOTE-EDIT-CONFLICT' && await dialog.confirm({ title: '远端文件冲突', message: '远端文件在打开后已被其他进程修改。确认强制覆盖远端版本？', confirmLabel: '覆盖远端', danger: true })) { await save(true); return } onError(cause) } finally { setSaving(false) } }
+  const close = async () => { if (!dirty || await dialog.confirm({ title: '放弃未保存修改', message: '当前远程编辑内容尚未保存，关闭将丢失修改。', confirmLabel: '放弃并关闭', danger: true })) onClose() }
+  return <div className="remote-editor-backdrop"><section className="remote-editor" role="dialog" aria-modal="true"><header><div><span className="eyebrow">REMOTE UTF-8 EDITOR</span><strong>{file.path}</strong><small>{file.size} B · {file.permissionMode?.toString(8) ?? '---'} · {file.modifiedAt ? new Date(file.modifiedAt).toLocaleString() : '—'}</small></div><button onClick={() => void close()}>×</button></header><textarea value={content} onChange={(event) => setContent(event.target.value)} spellCheck={false} /><footer><span>{dirty ? '● 未保存' : '已保存'} · UTF-8 · 最大 1 MiB</span><button onClick={() => void close()}>关闭</button><button disabled={!dirty || saving} onClick={() => void save()}>{saving ? '保存中…' : '原子保存'}</button></footer></section></div>
 }
 
 function PermissionEditor({ mode, onChange }: { mode: number; onChange: (mode: number) => void }) {

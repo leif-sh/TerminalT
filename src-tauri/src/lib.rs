@@ -123,6 +123,68 @@ fn health_check() -> HealthResponse {
     }
 }
 
+fn validate_external_url(url: &str) -> Result<(), AppError> {
+    if url != url.trim() || !(10..=2048).contains(&url.len()) {
+        return Err(AppError::validation("外部链接长度无效或包含首尾空白"));
+    }
+    let lower = url.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .ok_or_else(|| AppError::validation("仅支持打开 http:// 或 https:// 外部链接"))?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if host.is_empty() || host.starts_with(':') {
+        return Err(AppError::validation("外部链接缺少有效主机名"));
+    }
+    if url.bytes().any(|byte| {
+        byte.is_ascii_control()
+            || byte.is_ascii_whitespace()
+            || matches!(
+                byte,
+                b'"' | b'\'' | b'\\' | b'<' | b'>' | b'`' | b'|' | b'&' | b';' | b'$'
+            )
+    }) || lower.contains("%0a")
+        || lower.contains("%0d")
+    {
+        return Err(AppError::validation("外部链接包含不安全字符"));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), AppError> {
+    validate_external_url(&url)?;
+    open_validated_external_url(&url)
+}
+
+#[cfg(windows)]
+fn open_validated_external_url(url: &str) -> Result<(), AppError> {
+    use std::iter::once;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+
+    let operation: Vec<u16> = "open".encode_utf16().chain(once(0)).collect();
+    let target: Vec<u16> = url.encode_utf16().chain(once(0)).collect();
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    if (result as isize) <= 32 {
+        return Err(AppError::validation("无法在系统默认浏览器中打开链接"));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn open_validated_external_url(_url: &str) -> Result<(), AppError> {
+    Err(AppError::validation("当前平台暂不支持打开外部链接"))
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UpdateRuntimeSummary {
@@ -1293,6 +1355,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             health_check,
+            open_external_url,
             update_runtime_summary,
             check_for_update,
             download_update,
@@ -1453,5 +1516,24 @@ mod sftp_validation_tests {
         assert!(validate_destructive_remote_path("/home/user").is_err());
         assert!(validate_destructive_remote_path("/home/user/file").is_ok());
         assert!(validate_destructive_remote_path("/tmp/file").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod external_url_tests {
+    use super::validate_external_url;
+
+    #[test]
+    fn external_url_validation_allows_safe_http_and_https_only() {
+        assert!(validate_external_url("https://example.com/docs?page=1#top").is_ok());
+        assert!(validate_external_url("http://127.0.0.1:8080/health").is_ok());
+        assert!(validate_external_url("file:///C:/Windows/System32/cmd.exe").is_err());
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("ms-msdt:/id").is_err());
+        assert!(validate_external_url("https://example.com/a\nb").is_err());
+        assert!(validate_external_url("https://example.com/a%0d%0ab").is_err());
+        assert!(
+            validate_external_url(&format!("https://example.com/{}", "a".repeat(2050))).is_err()
+        );
     }
 }

@@ -1,6 +1,22 @@
 import type { ITerminalOptions, ITheme } from '@xterm/xterm'
+import { defaultShortcutBindings, normalizeShortcutBindings, type ShortcutBindings } from './shortcuts'
 
-export type TerminalThemeName = 'dark' | 'light'
+export type TerminalThemeName =
+  | 'dark'
+  | 'light'
+  | 'tokyo-night'
+  | 'one-dark'
+  | 'solarized-dark'
+  | 'dracula'
+
+export type RightClickAction = 'menu' | 'paste'
+
+export interface CustomTerminalTheme {
+  background?: string
+  foreground?: string
+  cursor?: string
+  selectionBackground?: string
+}
 
 export interface TerminalSettings {
   schemaVersion: number
@@ -11,6 +27,12 @@ export interface TerminalSettings {
   cursorStyle: NonNullable<ITerminalOptions['cursorStyle']>
   cursorBlink: boolean
   scrollback: number
+  copyOnSelect: boolean
+  rightClickAction: RightClickAction
+  middleClickPaste: boolean
+  customTheme?: CustomTerminalTheme
+  terminalPriorityShortcuts: boolean
+  shortcuts: ShortcutBindings
   confirmCloseSession: boolean
   keepaliveEnabled: boolean
   keepaliveSeconds: number
@@ -25,7 +47,7 @@ export interface TerminalSettings {
 }
 
 export const defaultTerminalSettings: TerminalSettings = {
-  schemaVersion: 2,
+  schemaVersion: 3,
   fontFamily: 'JetBrains Mono, Cascadia Code, Consolas, monospace',
   fontSize: 14,
   lineHeight: 1.2,
@@ -33,6 +55,12 @@ export const defaultTerminalSettings: TerminalSettings = {
   cursorStyle: 'bar',
   cursorBlink: true,
   scrollback: 10_000,
+  copyOnSelect: false,
+  rightClickAction: 'menu',
+  middleClickPaste: true,
+  customTheme: undefined,
+  terminalPriorityShortcuts: true,
+  shortcuts: { ...defaultShortcutBindings },
   confirmCloseSession: true,
   keepaliveEnabled: true,
   keepaliveSeconds: 30,
@@ -43,6 +71,15 @@ export const defaultTerminalSettings: TerminalSettings = {
   defaultDownloadDirectory: '',
   checkUpdatesOnStartup: true,
 }
+
+export const terminalThemeOptions: ReadonlyArray<{ id: TerminalThemeName; label: string }> = [
+  { id: 'dark', label: '深空蓝（默认）' },
+  { id: 'light', label: '明亮浅色' },
+  { id: 'tokyo-night', label: 'Tokyo Night' },
+  { id: 'one-dark', label: 'One Dark' },
+  { id: 'solarized-dark', label: 'Solarized Dark' },
+  { id: 'dracula', label: 'Dracula' },
+]
 
 export const terminalThemes: Record<TerminalThemeName, ITheme> = {
   dark: {
@@ -61,26 +98,97 @@ export const terminalThemes: Record<TerminalThemeName, ITheme> = {
     red: '#c9364f', brightRed: '#df5067', white: '#d7dee9', brightWhite: '#ffffff',
     yellow: '#9a6700', brightYellow: '#b77900',
   },
+  'tokyo-night': {
+    background: '#1a1b26', foreground: '#c0caf5', cursor: '#7aa2f7',
+    selectionBackground: '#33467c88', black: '#15161e', brightBlack: '#414868',
+    blue: '#7aa2f7', brightBlue: '#8db0ff', cyan: '#7dcfff', brightCyan: '#a4daff',
+    green: '#9ece6a', brightGreen: '#b9f27c', magenta: '#bb9af7', brightMagenta: '#c7a9ff',
+    red: '#f7768e', brightRed: '#ff899d', white: '#a9b1d6', brightWhite: '#c0caf5',
+    yellow: '#e0af68', brightYellow: '#faba4a',
+  },
+  'one-dark': {
+    background: '#1e2127', foreground: '#abb2bf', cursor: '#528bff',
+    selectionBackground: '#3e4451aa', black: '#1e2127', brightBlack: '#5c6370',
+    blue: '#61afef', brightBlue: '#74bef9', cyan: '#56b6c2', brightCyan: '#6ecfd9',
+    green: '#98c379', brightGreen: '#aed791', magenta: '#c678dd', brightMagenta: '#d48ee8',
+    red: '#e06c75', brightRed: '#eb838b', white: '#abb2bf', brightWhite: '#e6ebf5',
+    yellow: '#e5c07b', brightYellow: '#efd093',
+  },
+  'solarized-dark': {
+    background: '#002b36', foreground: '#839496', cursor: '#93a1a1',
+    selectionBackground: '#073642cc', black: '#073642', brightBlack: '#586e75',
+    blue: '#268bd2', brightBlue: '#4aa3e3', cyan: '#2aa198', brightCyan: '#3ec2b7',
+    green: '#859900', brightGreen: '#9fb600', magenta: '#d33682', brightMagenta: '#e65a9d',
+    red: '#dc322f', brightRed: '#ec524f', white: '#eee8d5', brightWhite: '#fdf6e3',
+    yellow: '#b58900', brightYellow: '#cfa10e',
+  },
+  dracula: {
+    background: '#282a36', foreground: '#f8f8f2', cursor: '#bd93f9',
+    selectionBackground: '#44475aaa', black: '#21222c', brightBlack: '#6272a4',
+    blue: '#6272a4', brightBlue: '#8be9fd', cyan: '#8be9fd', brightCyan: '#a4ffff',
+    green: '#50fa7b', brightGreen: '#69ff94', magenta: '#ff79c6', brightMagenta: '#ff92df',
+    red: '#ff5555', brightRed: '#ff6e6e', white: '#f8f8f2', brightWhite: '#ffffff',
+    yellow: '#f1fa8c', brightYellow: '#ffffa5',
+  },
 }
 
 const cursorStyles = new Set<TerminalSettings['cursorStyle']>(['block', 'bar', 'underline'])
+const themeNames = new Set<TerminalThemeName>(terminalThemeOptions.map((item) => item.id))
+
+export function isValidHexColor(value: unknown): value is string {
+  return typeof value === 'string' && /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(value.trim())
+}
+
+export function normalizeCustomTheme(value: unknown): CustomTerminalTheme | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const input = value as Partial<CustomTerminalTheme>
+  const normalized: CustomTerminalTheme = {}
+  if (isValidHexColor(input.background)) normalized.background = input.background.trim()
+  if (isValidHexColor(input.foreground)) normalized.foreground = input.foreground.trim()
+  if (isValidHexColor(input.cursor)) normalized.cursor = input.cursor.trim()
+  if (isValidHexColor(input.selectionBackground)) normalized.selectionBackground = input.selectionBackground.trim()
+  return Object.keys(normalized).length > 0 ? normalized : undefined
+}
+
+export function resolveTerminalTheme(settings: Pick<TerminalSettings, 'theme' | 'customTheme'>): ITheme {
+  const base = terminalThemes[settings.theme] ?? terminalThemes.dark
+  const custom = normalizeCustomTheme(settings.customTheme)
+  if (!custom) return base
+  return {
+    ...base,
+    ...(custom.background ? { background: custom.background } : {}),
+    ...(custom.foreground ? { foreground: custom.foreground } : {}),
+    ...(custom.cursor ? { cursor: custom.cursor } : {}),
+    ...(custom.selectionBackground ? { selectionBackground: custom.selectionBackground } : {}),
+  }
+}
 
 export function normalizeTerminalSettings(value: unknown): TerminalSettings {
-  if (!value || typeof value !== 'object') return { ...defaultTerminalSettings }
+  if (!value || typeof value !== 'object') {
+    return { ...defaultTerminalSettings, shortcuts: { ...defaultShortcutBindings } }
+  }
   const input = value as Partial<TerminalSettings>
   return {
-    schemaVersion: 2,
+    schemaVersion: 3,
     fontFamily: typeof input.fontFamily === 'string' && input.fontFamily.trim()
       ? input.fontFamily.trim()
       : defaultTerminalSettings.fontFamily,
     fontSize: clampNumber(input.fontSize, 10, 32, defaultTerminalSettings.fontSize),
     lineHeight: clampNumber(input.lineHeight, 1, 2, defaultTerminalSettings.lineHeight),
-    theme: input.theme === 'light' ? 'light' : 'dark',
+    theme: input.theme && themeNames.has(input.theme) ? input.theme : defaultTerminalSettings.theme,
     cursorStyle: input.cursorStyle && cursorStyles.has(input.cursorStyle)
       ? input.cursorStyle
       : defaultTerminalSettings.cursorStyle,
     cursorBlink: typeof input.cursorBlink === 'boolean' ? input.cursorBlink : defaultTerminalSettings.cursorBlink,
     scrollback: clampNumber(input.scrollback, 1_000, 100_000, defaultTerminalSettings.scrollback),
+    copyOnSelect: typeof input.copyOnSelect === 'boolean' ? input.copyOnSelect : defaultTerminalSettings.copyOnSelect,
+    rightClickAction: input.rightClickAction === 'paste' ? 'paste' : 'menu',
+    middleClickPaste: typeof input.middleClickPaste === 'boolean' ? input.middleClickPaste : defaultTerminalSettings.middleClickPaste,
+    customTheme: normalizeCustomTheme(input.customTheme),
+    terminalPriorityShortcuts: typeof input.terminalPriorityShortcuts === 'boolean'
+      ? input.terminalPriorityShortcuts
+      : defaultTerminalSettings.terminalPriorityShortcuts,
+    shortcuts: normalizeShortcutBindings(input.shortcuts),
     confirmCloseSession: typeof input.confirmCloseSession === 'boolean'
       ? input.confirmCloseSession
       : defaultTerminalSettings.confirmCloseSession,

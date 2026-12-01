@@ -15,10 +15,12 @@ import type {
   ConnectionProfile,
 } from '../../domain/connection/types'
 import {
+  ENVIRONMENT_TAG_META,
   initialConnectionDraft,
   toSaveConnectionRequest,
   toConnectionRequest,
   validateConnectionDraft,
+  type EnvironmentTag,
 } from '../../domain/connection/types'
 import {
   cancelOperation,
@@ -361,13 +363,26 @@ export function ConnectionDialog({
           <Field label="连接名称" error={errors.name}>
             <input value={draft.name} onChange={(event) => update('name', event.target.value)} placeholder="默认使用主机名" maxLength={64} />
           </Field>
-          {groups.length > 0 && (
-            <Field label="分组">
-              <select value={draft.groupId} onChange={(event) => update('groupId', event.target.value)}>
-                {groups.map((group) => <option key={group.id} value={group.id}>{group.name}</option>)}
+          <div className="form-grid">
+            {groups.length > 0 && (
+              <Field label="分组">
+                <select value={draft.groupId} onChange={(event) => update('groupId', event.target.value)}>
+                  {groups.map((group) => <option key={group.id} value={group.id}>{group.name}</option>)}
+                </select>
+              </Field>
+            )}
+            <Field label="环境标识">
+              <select
+                value={draft.environmentTag ?? ''}
+                onChange={(event) => update('environmentTag', (event.target.value || undefined) as EnvironmentTag | undefined)}
+              >
+                <option value="">无标识</option>
+                {(Object.entries(ENVIRONMENT_TAG_META) as Array<[EnvironmentTag, (typeof ENVIRONMENT_TAG_META)[EnvironmentTag]]>).map(([tag, meta]) => (
+                  <option key={tag} value={tag}>{meta.label}</option>
+                ))}
               </select>
             </Field>
-          )}
+          </div>
           <div className="form-grid host-grid">
             <Field label="主机地址" error={errors.host}>
               <input value={draft.host} onChange={(event) => update('host', event.target.value)} placeholder="example.com 或 192.168.1.10" autoFocus />

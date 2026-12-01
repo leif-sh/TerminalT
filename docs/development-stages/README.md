@@ -19,7 +19,7 @@
 | 10 | [安全更新与发布](./STAGE_10_SECURE_UPDATES_AND_RELEASE.md) | 建立签名更新、失败恢复和发布链路 | 安全发布 RC |
 | 11 | [终端工作区效率](./STAGE_11_TERMINAL_WORKSPACE.md) | 支持分屏、布局、标签增强和自动重连 | 工作区 RC |
 | 12 | [运维生产力](./STAGE_12_OPERATIONS_PRODUCTIVITY.md) | 支持快速命令、并发会话、监控和远程编辑 | 核心替代版 |
-| 13 | [终端核心体验、快捷键与全局命令面板](../CONSOLE_TOOL_EVOLUTION_PLAN.md#41-阶段-13终端核心体验快捷键与全局命令面板p0) | WebGL/WebLinks/正则搜索、主题与环境色标、`Ctrl+K` 命令面板、可配置快捷键 | 控制台体验基线 |
+| 13 | [终端核心体验、快捷键与全局命令面板](./STAGE_13_TERMINAL_EXPERIENCE_AND_SHORTCUTS.md) | WebGL/WebLinks/正则搜索、主题与环境色标、`Ctrl+K` 命令面板、可配置快捷键 | 控制台体验基线 |
 | 14 | [本地终端（ConPTY）与多后端会话抽象](../CONSOLE_TOOL_EVOLUTION_PLAN.md#42-阶段-14本地终端conpty与多后端会话抽象p0) | 抽象 `SessionBackend`、PowerShell/CMD/Git Bash/WSL 本地终端与混合分屏 | 统一控制台 Beta |
 | 15 | [SSH 进阶协议与连接资产升级](../CONSOLE_TOOL_EVOLUTION_PLAN.md#43-阶段-15ssh-进阶协议与连接资产升级p0p1) | Agent 转发、启动命令、编码支持、密钥管理、`~/.ssh/config` 导入、树形分组与共享凭据 | 专业运维 Beta |
 | 16 | [SFTP 深度工作流与现代远程编辑器](../CONSOLE_TOOL_EVOLUTION_PLAN.md#44-阶段-16sftp-深度工作流与现代远程编辑器p1) | 传输暂停/续传、交互式冲突确认、双栏/Follow CWD、CodeMirror 6 与外部编辑器联动 | 文件与编辑 RC |

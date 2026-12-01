@@ -7,6 +7,7 @@ import {
   parseQuickTarget,
   filterConnections,
   toSaveConnectionRequest,
+  draftFromProfile,
 } from './types'
 
 describe('connection form', () => {
@@ -111,5 +112,15 @@ describe('connection form', () => {
     expect(filterConnections([profile], 'deploy')).toHaveLength(1)
     expect(filterConnections([profile], 'database')).toHaveLength(1)
     expect(filterConnections([profile], 'missing')).toHaveLength(0)
+  })
+
+  it('preserves environmentTag across draft and save request mapping', () => {
+    const draft = { ...initialConnectionDraft, host: 'prod.example', username: 'ops', password: 'secret', environmentTag: 'prod' as const }
+    expect(toSaveConnectionRequest(draft).environmentTag).toBe('prod')
+    expect(draftFromProfile({
+      id: '1', name: 'Prod', host: 'prod.example', port: 22, username: 'ops',
+      authType: 'password', groupId: 'default', timeoutSeconds: 15, environmentTag: 'staging',
+      createdAt: '', updatedAt: '',
+    }).environmentTag).toBe('staging')
   })
 })

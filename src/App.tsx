@@ -1,32 +1,37 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import './App.css'
 import { Icon } from './components/Icon'
+import { useDialog } from './components/dialogContext'
 import { useSessionController } from './features/sessions/useSessionController'
 import { WorkspaceView } from './features/workspace/WorkspaceView'
 import { useWorkspaceController } from './features/workspace/useWorkspaceController'
 import { useWorkspaceShortcuts } from './features/workspace/useWorkspaceShortcuts'
+import { CommandPalette } from './features/command-palette/CommandPalette'
+import type { PaletteItem } from './features/command-palette/search'
 import { ConnectionDialog } from './features/connections/ConnectionDialog'
 import { TunnelsView } from './features/tunnels/TunnelsView'
 import { UpdateSettings, UpdateStartupCheck } from './features/updates/UpdateSettings'
 import type { ConnectionAssetSnapshot, ConnectionDraft, ConnectionProfile, ConnectionRequest, HostKeyApproval, SaveConnectionRequest } from './domain/connection/types'
-import { draftFromProfile, filterConnections, initialConnectionDraft, parseQuickTarget, toReconnectDraft } from './domain/connection/types'
+import { ENVIRONMENT_TAG_META, draftFromProfile, filterConnections, initialConnectionDraft, parseQuickTarget, toReconnectDraft } from './domain/connection/types'
+import { renderQuickCommand, type QuickCommandSnapshot } from './domain/operations/types'
 import {
   clearDiagnostics, clearHostKeys, clearRecentTargets, copyConnectionProfile, deleteConnectionGroup, deleteConnectionProfile,
   deleteHostKey, diagnosticsPath, exportConnectionAssets, exportDiagnostics, healthCheck, importConnectionAssets,
-  listConnectionAssets, listHostKeys, loadSettings, normalizeCommandError, recordRecentTarget,
+  listConnectionAssets, listHostKeys, loadQuickCommands, loadSettings, normalizeCommandError, recordRecentTarget,
   saveConnectionGroup, saveConnectionProfile, saveSettings, type HealthResponse,
-  saveWindowState,
+  saveWindowState, writeSession,
 } from './lib/ipc'
 import { t } from './lib/i18n'
-import type { TerminalSettings } from './domain/terminal/settings'
-import { normalizeTerminalSettings } from './domain/terminal/settings'
+import { normalizeCustomTheme, normalizeTerminalSettings, resolveTerminalTheme, terminalThemeOptions, type CustomTerminalTheme, type TerminalSettings } from './domain/terminal/settings'
+import { defaultShortcutBindings, formatKeyboardEventToShortcut, SHORTCUT_ACTION_META, validateShortcutBindings, type ShortcutAction, type ShortcutBindings } from './domain/terminal/shortcuts'
 import type { RestorableSessionRef } from './domain/workspace/types'
 import { leafNodes } from './domain/workspace/types'
 
 type View = 'connections' | 'tunnels' | 'settings'
 
 function App() {
+  const dialog = useDialog()
   const [view, setView] = useState<View>('connections')
   const [health, setHealth] = useState<HealthResponse | null>(null)
   const [healthError, setHealthError] = useState<string>()
@@ -40,6 +45,11 @@ function App() {
   const [terminalSettings, setTerminalSettings] = useState(readTerminalSettings)
   const [settingsError, setSettingsError] = useState<string>()
   const [chromeDrawerOpen, setChromeDrawerOpen] = useState(false)
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
+  const [operationsOpen, setOperationsOpen] = useState(false)
+  const [sftpToggleSignal, setSftpToggleSignal] = useState(0)
+  const [quickCommands, setQuickCommands] = useState<QuickCommandSnapshot>({ schemaVersion: 1, groups: [], commands: [] })
+  const [settingsSectionRequest, setSettingsSectionRequest] = useState<'general' | 'terminal' | 'shortcuts' | 'security' | 'updates' | 'logs'>()
   const {
     sessions,
     error,
@@ -122,7 +132,14 @@ function App() {
 
   useEffect(() => {
     void loadSettings().then((value) => setTerminalSettings(normalizeTerminalSettings(value))).catch((cause) => setSettingsError(normalizeCommandError(cause).message))
+    void loadQuickCommands().then(setQuickCommands).catch(() => undefined)
   }, [])
+
+  useEffect(() => {
+    if (commandPaletteOpen) {
+      void loadQuickCommands().then(setQuickCommands).catch(() => undefined)
+    }
+  }, [commandPaletteOpen])
 
   const updateSettings = async (next: TerminalSettings) => {
     const previous = terminalSettings
@@ -135,11 +152,19 @@ function App() {
     const sessionId = workspace.runtime.sessionsByPane[paneId]
     if (sessionId) {
       const session = sessions.find((candidate) => candidate.id === sessionId)
-      if (session && terminalSettings.confirmCloseSession && session.status === 'connected' && !window.confirm(`关闭“${session.title}”窗格？会话将断开。`)) return
+      if (session && terminalSettings.confirmCloseSession && session.status === 'connected') {
+        const confirmed = await dialog.confirm({
+          title: `关闭“${session.title}”窗格`,
+          message: '当前窗格存在活动 SSH 会话，关闭后将断开远端连接。',
+          confirmLabel: '关闭窗格',
+          danger: true,
+        })
+        if (!confirmed) return
+      }
       await closeSession(sessionId)
     }
     workspace.closePane(tabId, paneId)
-  }, [closeSession, sessions, terminalSettings.confirmCloseSession, workspace])
+  }, [closeSession, dialog, sessions, terminalSettings.confirmCloseSession, workspace])
 
   const requestCloseTab = useCallback(async (tabId: string) => {
     const tab = workspace.snapshot.tabs.find((candidate) => candidate.id === tabId)
@@ -148,10 +173,18 @@ function App() {
       .map((pane) => workspace.runtime.sessionsByPane[pane.id])
       .map((sessionId) => sessions.find((session) => session.id === sessionId))
       .filter((session) => session?.status === 'connected')
-    if (terminalSettings.confirmCloseSession && connected.length > 0 && !window.confirm(`关闭“${tab.title}”及其中 ${connected.length} 个活动会话？`)) return
+    if (terminalSettings.confirmCloseSession && connected.length > 0) {
+      const confirmed = await dialog.confirm({
+        title: `关闭“${tab.title}”标签`,
+        message: `该标签内包含 ${connected.length} 个活动会话，关闭后将全部断开。`,
+        confirmLabel: '关闭标签',
+        danger: true,
+      })
+      if (!confirmed) return
+    }
     const sessionIds = workspace.closeTab(tabId)
     await Promise.all(sessionIds.map((sessionId) => closeSession(sessionId)))
-  }, [closeSession, sessions, terminalSettings.confirmCloseSession, workspace])
+  }, [closeSession, dialog, sessions, terminalSettings.confirmCloseSession, workspace])
 
   const splitWorkspace = useCallback((direction: 'horizontal' | 'vertical') => {
     try {
@@ -160,14 +193,17 @@ function App() {
       setDialogDraft({ ...initialConnectionDraft, timeoutSeconds: terminalSettings.connectionTimeoutSeconds })
       setConnectionDialogOpen(true)
     } catch (cause) {
-      window.alert(normalizeCommandError(cause).message)
+      void dialog.alert({ title: '无法拆分窗格', message: normalizeCommandError(cause).message })
     }
-  }, [terminalSettings.connectionTimeoutSeconds, workspace])
+  }, [dialog, terminalSettings.connectionTimeoutSeconds, workspace])
 
   useWorkspaceShortcuts({
     enabled: view === 'connections',
-    dialogOpen: connectionDialogOpen,
+    dialogOpen: connectionDialogOpen || commandPaletteOpen,
     tabCount: workspace.snapshot.tabs.length,
+    shortcuts: terminalSettings.shortcuts,
+    terminalPriorityShortcuts: terminalSettings.terminalPriorityShortcuts,
+    onOpenCommandPalette: () => { setChromeDrawerOpen(false); setCommandPaletteOpen((openState) => !openState) },
     onCloseActivePane: () => { if (workspace.activeTab) void requestClosePane(workspace.activeTab.id, workspace.activeTab.activePaneId) },
     onCycleTab: () => {
       const index = workspace.snapshot.tabs.findIndex((tab) => tab.id === workspace.snapshot.activeTabId)
@@ -184,7 +220,140 @@ function App() {
       const next = panes[(index + offset + panes.length) % panes.length]
       if (next) workspace.activatePane(tab.id, next.id)
     },
+    onToggleSftp: () => setSftpToggleSignal((value) => value + 1),
+    onToggleOperations: () => setOperationsOpen((value) => !value),
   })
+
+  const activeWorkspaceSessionId = workspace.activeTab ? workspace.runtime.sessionsByPane[workspace.activeTab.activePaneId] : undefined
+  const activeWorkspaceSession = sessions.find((candidate) => candidate.id === activeWorkspaceSessionId)
+
+  const paletteItems = useMemo<PaletteItem[]>(() => {
+    const items: PaletteItem[] = []
+    for (const tab of workspace.snapshot.tabs) {
+      items.push({
+        id: `tab:${tab.id}`,
+        kind: 'tab',
+        title: tab.title,
+        subtitle: `${leafNodes(tab.root).length} 个窗格`,
+        badge: tab.id === workspace.snapshot.activeTabId ? '当前' : undefined,
+        keywords: 'tab workspace',
+        run: () => {
+          setView('connections')
+          workspace.activateTab(tab.id)
+        },
+      })
+    }
+    for (const profile of assets?.connections ?? []) {
+      items.push({
+        id: `conn:${profile.id}`,
+        kind: 'connection',
+        title: profile.name,
+        subtitle: `${profile.username}@${profile.host}:${profile.port}`,
+        environmentTag: profile.environmentTag,
+        keywords: `${profile.note ?? ''} ${profile.host} ${profile.username}`,
+        run: () => {
+          setView('connections')
+          setQuickSource(undefined)
+          setDialogDraft(draftFromProfile(profile))
+          setAutoConnectSaved(true)
+          setConnectionDialogOpen(true)
+        },
+      })
+    }
+    for (const command of quickCommands.commands) {
+      const canPasteDirectly = command.parameters.length === 0 && activeWorkspaceSession?.status === 'connected'
+      items.push({
+        id: `cmd:${command.id}`,
+        kind: 'command',
+        title: command.name,
+        subtitle: command.command,
+        badge: canPasteDirectly ? '粘贴到终端' : '在运维面板打开',
+        keywords: command.description ?? '',
+        run: () => {
+          setView('connections')
+          if (canPasteDirectly && activeWorkspaceSession) {
+            try {
+              const rendered = renderQuickCommand(command, {}).text
+              void writeSession(activeWorkspaceSession.id, rendered)
+              return
+            } catch {
+              // Fall back to opening the operations panel when parameters are required.
+            }
+          }
+          setOperationsOpen(true)
+        },
+      })
+    }
+    items.push(
+      {
+        id: 'action:new-connection',
+        kind: 'action',
+        title: '新建 SSH 连接',
+        subtitle: '打开连接配置对话框',
+        keywords: 'new connection ssh',
+        run: () => {
+          setView('connections')
+          setQuickSource(undefined)
+          setDialogDraft({ ...initialConnectionDraft, timeoutSeconds: terminalSettings.connectionTimeoutSeconds })
+          setConnectionDialogOpen(true)
+        },
+      },
+      {
+        id: 'action:split-h',
+        kind: 'action',
+        title: '向右拆分窗格',
+        shortcut: terminalSettings.shortcuts.splitHorizontal,
+        keywords: 'split horizontal',
+        run: () => { setView('connections'); splitWorkspace('horizontal') },
+      },
+      {
+        id: 'action:split-v',
+        kind: 'action',
+        title: '向下拆分窗格',
+        shortcut: terminalSettings.shortcuts.splitVertical,
+        keywords: 'split vertical',
+        run: () => { setView('connections'); splitWorkspace('vertical') },
+      },
+      {
+        id: 'action:toggle-sftp',
+        kind: 'action',
+        title: '切换 SFTP 文件面板',
+        shortcut: terminalSettings.shortcuts.toggleSftp,
+        keywords: 'sftp files',
+        run: () => { setView('connections'); setSftpToggleSignal((value) => value + 1) },
+      },
+      {
+        id: 'action:toggle-ops',
+        kind: 'action',
+        title: '切换运维工具面板',
+        shortcut: terminalSettings.shortcuts.toggleOperations,
+        keywords: 'operations quick commands monitor',
+        run: () => { setView('connections'); setOperationsOpen((value) => !value) },
+      },
+      {
+        id: 'action:nav-tunnels',
+        kind: 'action',
+        title: '打开 SSH 隧道管理',
+        keywords: 'tunnel port forward socks5',
+        run: () => { setChromeDrawerOpen(false); setView('tunnels') },
+      },
+      {
+        id: 'action:nav-shortcuts',
+        kind: 'action',
+        title: '打开快捷键设置',
+        keywords: 'settings shortcuts keybindings',
+        run: () => { setChromeDrawerOpen(false); setSettingsSectionRequest('shortcuts'); setView('settings') },
+      },
+      {
+        id: 'action:nav-settings',
+        kind: 'action',
+        title: '打开终端与偏好设置',
+        keywords: 'settings theme font',
+        run: () => { setChromeDrawerOpen(false); setSettingsSectionRequest('terminal'); setView('settings') },
+      },
+    )
+    return items
+  }, [activeWorkspaceSession, assets?.connections, quickCommands.commands, splitWorkspace, terminalSettings.connectionTimeoutSeconds, terminalSettings.shortcuts, workspace])
 
   const reconnectTarget = sessions.find((session) => session.id === reconnectSessionId)
   const closeConnectionDialog = () => {
@@ -261,21 +430,23 @@ function App() {
             <ConnectionsPanel
               assets={assets}
               activeSessionTitles={new Set(sessions.map((session) => session.title))}
+              commandPaletteShortcut={terminalSettings.shortcuts.commandPalette}
               error={assetError}
+              onOpenCommandPalette={() => setCommandPaletteOpen(true)}
               onNewConnection={() => { setQuickSource(undefined); setDialogDraft({ ...initialConnectionDraft, timeoutSeconds: terminalSettings.connectionTimeoutSeconds }); setConnectionDialogOpen(true) }}
               onOpenConnection={(profile) => { setQuickSource(undefined); setDialogDraft(draftFromProfile(profile)); setConnectionDialogOpen(true) }}
               onConnectConnection={(profile) => { setQuickSource(undefined); setDialogDraft(draftFromProfile(profile)); setAutoConnectSaved(true); setConnectionDialogOpen(true) }}
               onQuickConnection={(draft, source) => { setQuickSource(source); setDialogDraft({ ...draft, timeoutSeconds: terminalSettings.connectionTimeoutSeconds }); setConnectionDialogOpen(true) }}
               onCopy={(id) => runAssetAction(() => copyConnectionProfile(id))}
               onDelete={async (profile) => {
-                if (window.confirm(`删除连接“${profile.name}”？已建立的会话不会关闭，私钥文件不会被删除。`)) {
+                if (await dialog.confirm({ title: `删除连接“${profile.name}”`, message: '已建立的会话不会关闭，本地私钥文件不会被删除。', confirmLabel: '确认删除', danger: true })) {
                   await runAssetAction(() => deleteConnectionProfile(profile.id))
                 }
               }}
               onCreateGroup={(name) => runAssetAction(() => saveConnectionGroup(name))}
               onRenameGroup={(id, name) => runAssetAction(() => saveConnectionGroup(name, id))}
               onDeleteGroup={async (id, name) => {
-                if (window.confirm(`删除分组“${name}”？其中连接将移入默认分组。`)) {
+                if (await dialog.confirm({ title: `删除分组“${name}”`, message: '该分组内的连接将自动移入默认分组。', confirmLabel: '确认删除', danger: true })) {
                   await runAssetAction(() => deleteConnectionGroup(id))
                 }
               }}
@@ -290,6 +461,10 @@ function App() {
               settings={terminalSettings}
               error={error ?? workspace.error}
               warning={workspace.warning}
+              operationsOpen={operationsOpen}
+              sftpToggleSignal={sftpToggleSignal}
+              onToggleOperations={() => setOperationsOpen((value) => !value)}
+              onCloseOperations={() => setOperationsOpen(false)}
               onNewConnection={() => { setQuickSource(undefined); setDialogDraft({ ...initialConnectionDraft, timeoutSeconds: terminalSettings.connectionTimeoutSeconds }); setConnectionDialogOpen(true) }}
               onActivateTab={workspace.activateTab}
               onActivatePane={workspace.activatePane}
@@ -318,7 +493,7 @@ function App() {
         ) : view === 'tunnels' ? (
           <TunnelsView assets={assets} sessions={sessions} onAssetsChanged={refreshAssets} />
         ) : (
-          <SettingsView currentVersion={health?.appVersion ?? '—'} settings={terminalSettings} assets={assets} error={settingsError} onAssetsChanged={refreshAssets} onChange={(value) => void updateSettings(value)} />
+          <SettingsView currentVersion={health?.appVersion ?? '—'} settings={terminalSettings} assets={assets} error={settingsError} requestedSection={settingsSectionRequest} onSectionHandled={() => setSettingsSectionRequest(undefined)} onAssetsChanged={refreshAssets} onChange={(value) => void updateSettings(value)} />
         )}
       </section>
       <ConnectionDialog
@@ -390,6 +565,12 @@ function App() {
         }}
       />
       <UpdateStartupCheck currentVersion={health?.appVersion ?? '—'} settings={terminalSettings} onChange={(value) => void updateSettings(value)} />
+      <CommandPalette
+        open={commandPaletteOpen}
+        items={paletteItems}
+        shortcutHint={terminalSettings.shortcuts.commandPalette}
+        onClose={() => setCommandPaletteOpen(false)}
+      />
     </main>
   )
 }
@@ -397,7 +578,9 @@ function App() {
 interface ConnectionsPanelProps {
   assets?: ConnectionAssetSnapshot
   activeSessionTitles: Set<string>
+  commandPaletteShortcut: string
   error?: string
+  onOpenCommandPalette: () => void
   onNewConnection: () => void
   onOpenConnection: (profile: ConnectionProfile) => void
   onConnectConnection: (profile: ConnectionProfile) => void
@@ -409,7 +592,8 @@ interface ConnectionsPanelProps {
   onDeleteGroup: (id: string, name: string) => Promise<void>
 }
 
-function ConnectionsPanel({ assets, activeSessionTitles, error, onNewConnection, onOpenConnection, onConnectConnection, onQuickConnection, onCopy, onDelete, onCreateGroup, onRenameGroup, onDeleteGroup }: ConnectionsPanelProps) {
+function ConnectionsPanel({ assets, activeSessionTitles, commandPaletteShortcut, error, onOpenCommandPalette, onNewConnection, onOpenConnection, onConnectConnection, onQuickConnection, onCopy, onDelete, onCreateGroup, onRenameGroup, onDeleteGroup }: ConnectionsPanelProps) {
+  const dialog = useDialog()
   const [query, setQuery] = useState('')
   const [quickTarget, setQuickTarget] = useState('')
   const [quickError, setQuickError] = useState<string>()
@@ -440,7 +624,9 @@ function ConnectionsPanel({ assets, activeSessionTitles, error, onNewConnection,
       <label className="search-field">
         <Icon name="search" />
         <input type="search" placeholder={t('searchConnections')} value={query} onChange={(event) => setQuery(event.target.value)} aria-label={t('searchConnections')} />
-        <kbd>⌘ K</kbd>
+        <button className="search-shortcut-button" type="button" onClick={onOpenCommandPalette} title={`打开全局命令面板 (${commandPaletteShortcut})`}>
+          <kbd>{commandPaletteShortcut}</kbd>
+        </button>
       </label>
 
       {error && <div className="inline-error" role="alert">{error}</div>}
@@ -455,13 +641,16 @@ function ConnectionsPanel({ assets, activeSessionTitles, error, onNewConnection,
         return <section className="connection-group" key={group.id}>
           <div className="group-heading">
             <span><Icon name="chevron" />{group.name}</span>
-            <span className="group-tools"><span className="count-badge">{profiles.length}</span>{group.id !== assets.defaultGroupId && <><button type="button" aria-label={`重命名${group.name}`} onClick={() => { const name = window.prompt('新的分组名称', group.name); if (name?.trim()) void onRenameGroup(group.id, name.trim()) }}>✎</button><button type="button" aria-label={`删除${group.name}`} onClick={() => void onDeleteGroup(group.id, group.name)}>×</button></>}</span>
+            <span className="group-tools"><span className="count-badge">{profiles.length}</span>{group.id !== assets.defaultGroupId && <><button type="button" aria-label={`重命名${group.name}`} onClick={() => { void dialog.prompt({ title: '重命名分组', initialValue: group.name, placeholder: '输入新的分组名称', maxLength: 64 }).then((name) => { if (name) void onRenameGroup(group.id, name) }) }}>✎</button><button type="button" aria-label={`删除${group.name}`} onClick={() => void onDeleteGroup(group.id, group.name)}>×</button></>}</span>
           </div>
-          {profiles.map((profile) => <article className={selectedId === profile.id ? 'connection-list-item selected' : 'connection-list-item'} key={profile.id} onDoubleClick={() => onConnectConnection(profile)}>
-            <span className="connection-list-icon"><Icon name="server" /></span>
-            <button className="connection-main" type="button" onClick={() => setSelectedId(profile.id)}><strong><span className={`status-dot ${activeSessionTitles.has(profile.name) ? 'online' : ''}`} />{profile.name}</strong><span>{profile.username}@{profile.host}:{profile.port}</span></button>
-            <div className="connection-actions" onDoubleClick={(event) => event.stopPropagation()}><button type="button" onClick={() => onOpenConnection(profile)} aria-label={`编辑${profile.name}`}>✎</button><button type="button" onClick={() => void onCopy(profile.id)} aria-label={`复制${profile.name}`}>⧉</button><button type="button" onClick={() => void onDelete(profile)} aria-label={`删除${profile.name}`}>×</button></div>
-          </article>)}
+          {profiles.map((profile) => {
+            const env = profile.environmentTag ? ENVIRONMENT_TAG_META[profile.environmentTag] : undefined
+            return <article className={`${selectedId === profile.id ? 'connection-list-item selected' : 'connection-list-item'}${profile.environmentTag ? ` env-border-${profile.environmentTag}` : ''}`} key={profile.id} onDoubleClick={() => onConnectConnection(profile)}>
+              <span className="connection-list-icon"><Icon name="server" /></span>
+              <button className="connection-main" type="button" onClick={() => setSelectedId(profile.id)}><strong><span className={`status-dot ${activeSessionTitles.has(profile.name) ? 'online' : ''}`} />{profile.name}{env && <span className={`env-badge env-${profile.environmentTag}`}><i aria-hidden="true" />{env.shortLabel}</span>}</strong><span>{profile.username}@{profile.host}:{profile.port}</span></button>
+              <div className="connection-actions" onDoubleClick={(event) => event.stopPropagation()}><button type="button" onClick={() => onOpenConnection(profile)} aria-label={`编辑${profile.name}`}>✎</button><button type="button" onClick={() => void onCopy(profile.id)} aria-label={`复制${profile.name}`}>⧉</button><button type="button" onClick={() => void onDelete(profile)} aria-label={`删除${profile.name}`}>×</button></div>
+            </article>
+          })}
         </section>
       })}
 
@@ -485,15 +674,65 @@ function ConnectionsPanel({ assets, activeSessionTitles, error, onNewConnection,
   )
 }
 
-function SettingsView({ currentVersion, settings, assets, error, onChange, onAssetsChanged }: { currentVersion: string; settings: TerminalSettings; assets?: ConnectionAssetSnapshot; error?: string; onChange: (settings: TerminalSettings) => void; onAssetsChanged: () => Promise<void> }) {
-  const [section, setSection] = useState<'general' | 'terminal' | 'security' | 'updates' | 'logs'>('terminal')
+type SettingsSection = 'general' | 'terminal' | 'shortcuts' | 'security' | 'updates' | 'logs'
+
+function SettingsView({ currentVersion, settings, assets, error, requestedSection, onSectionHandled, onChange, onAssetsChanged }: { currentVersion: string; settings: TerminalSettings; assets?: ConnectionAssetSnapshot; error?: string; requestedSection?: SettingsSection; onSectionHandled?: () => void; onChange: (settings: TerminalSettings) => void; onAssetsChanged: () => Promise<void> }) {
+  const dialog = useDialog()
+  const [section, setSection] = useState<SettingsSection>('terminal')
   const [hostKeys, setHostKeys] = useState<Awaited<ReturnType<typeof listHostKeys>>>([])
   const [message, setMessage] = useState<string>()
   const [logPath, setLogPath] = useState('')
+  const [recordingAction, setRecordingAction] = useState<ShortcutAction>()
+  const [shortcutError, setShortcutError] = useState<string>()
   const update = <Key extends keyof TerminalSettings>(key: Key, value: TerminalSettings[Key]) => {
     onChange(normalizeTerminalSettings({ ...settings, [key]: value }))
   }
+  const updateCustomTheme = (key: keyof CustomTerminalTheme, value: string | undefined) => {
+    const next = { ...(settings.customTheme ?? {}), [key]: value || undefined }
+    update('customTheme', normalizeCustomTheme(next))
+  }
+  const applyShortcuts = useCallback((nextShortcuts: ShortcutBindings) => {
+    const validation = validateShortcutBindings(nextShortcuts)
+    if (validation) {
+      setShortcutError(`${validation.message} (${validation.code})`)
+      return
+    }
+    setShortcutError(undefined)
+    onChange(normalizeTerminalSettings({ ...settings, shortcuts: nextShortcuts }))
+  }, [onChange, settings])
+
+  useEffect(() => {
+    if (requestedSection) {
+      setSection(requestedSection)
+      onSectionHandled?.()
+    }
+  }, [onSectionHandled, requestedSection])
+
   useEffect(() => { if (section === 'security') void listHostKeys().then(setHostKeys); if (section === 'logs') void diagnosticsPath().then(setLogPath) }, [section])
+
+  useEffect(() => {
+    if (!recordingAction) return
+    const handleRecord = (event: KeyboardEvent) => {
+      event.preventDefault()
+      event.stopPropagation()
+      if (event.key === 'Escape') {
+        setRecordingAction(undefined)
+        return
+      }
+      const formatted = formatKeyboardEventToShortcut(event)
+      if (!formatted) {
+        setShortcutError('请按下包含 Ctrl 或 Alt 的有效组合键 (SHORTCUT-INVALID)')
+        return
+      }
+      const next = { ...settings.shortcuts, [recordingAction]: formatted }
+      setRecordingAction(undefined)
+      applyShortcuts(next)
+    }
+    window.addEventListener('keydown', handleRecord, true)
+    return () => window.removeEventListener('keydown', handleRecord, true)
+  }, [applyShortcuts, recordingAction, settings.shortcuts])
+
+  const previewTheme = resolveTerminalTheme(settings)
   const exportAssets = async () => { const path = await save({ defaultPath: 'terminalt-connections.json', filters: [{ name: 'JSON', extensions: ['json'] }] }); if (!path) return; const result = await exportConnectionAssets(path); setMessage(`已导出 ${result.connections} 个连接、${result.groups} 个分组到 ${result.path}`) }
   const importAssets = async () => { const path = await open({ multiple: false, filters: [{ name: 'JSON', extensions: ['json'] }] }); if (!path) return; const result = await importConnectionAssets(path); await onAssetsChanged(); setMessage(`已导入 ${result.connections} 个连接；重名 ${result.duplicateNames}，重建 ID ${result.regeneratedIds}`) }
   return (
@@ -504,6 +743,7 @@ function SettingsView({ currentVersion, settings, assets, error, onChange, onAss
         </header>
         <button className={section === 'general' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('general')}><Icon name="settings" />通用与连接</button>
         <button className={section === 'terminal' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('terminal')}><Icon name="terminal" />{t('terminalSettings')}</button>
+        <button className={section === 'shortcuts' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('shortcuts')}><Icon name="key" />快捷键</button>
         <button className={section === 'security' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('security')}><Icon name="shield" />安全与数据</button>
         <button className={section === 'updates' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('updates')}><Icon name="server" />安全更新</button>
         <button className={section === 'logs' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('logs')}><Icon name="server" />诊断日志</button>
@@ -519,20 +759,66 @@ function SettingsView({ currentVersion, settings, assets, error, onChange, onAss
         </header>
         <div className="settings-card">
           <SettingControl label="字体族" hint="优先使用已安装的等宽字体"><input value={settings.fontFamily} onChange={(event) => update('fontFamily', event.target.value)} /></SettingControl>
-          <SettingControl label="字号" hint="10～32 px"><input type="number" min="10" max="32" value={settings.fontSize} onChange={(event) => update('fontSize', Number(event.target.value))} /></SettingControl>
+          <SettingControl label="字号" hint="10～32 px（支持单窗格 Ctrl+滚轮 缩放）"><input type="number" min="10" max="32" value={settings.fontSize} onChange={(event) => update('fontSize', Number(event.target.value))} /></SettingControl>
           <SettingControl label="行高" hint="1.0～2.0"><input type="number" min="1" max="2" step="0.1" value={settings.lineHeight} onChange={(event) => update('lineHeight', Number(event.target.value))} /></SettingControl>
-          <SettingControl label="终端主题" hint="内置浅色与深色主题"><select value={settings.theme} onChange={(event) => update('theme', event.target.value as TerminalSettings['theme'])}><option value="dark">深色</option><option value="light">浅色</option></select></SettingControl>
+          <SettingControl label="终端主题" hint="内置 6 套终端配色，可下方微调调色板"><select value={settings.theme} onChange={(event) => update('theme', event.target.value as TerminalSettings['theme'])}>{terminalThemeOptions.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}</select></SettingControl>
+          <SettingControl label="自定义调色板" hint="覆盖当前主题的背景、前景、光标或选区色">
+            <div className="custom-theme-controls">
+              <label title="背景色"><span>背景</span><input type="color" value={previewTheme.background ?? '#050b15'} onChange={(event) => updateCustomTheme('background', event.target.value)} /></label>
+              <label title="前景色"><span>前景</span><input type="color" value={previewTheme.foreground ?? '#d9e5f5'} onChange={(event) => updateCustomTheme('foreground', event.target.value)} /></label>
+              <label title="光标色"><span>光标</span><input type="color" value={previewTheme.cursor ?? '#5f8cff'} onChange={(event) => updateCustomTheme('cursor', event.target.value)} /></label>
+              <button type="button" disabled={!settings.customTheme} onClick={() => update('customTheme', undefined)}>重置</button>
+            </div>
+          </SettingControl>
           <SettingControl label="光标形状" hint="块、竖线或下划线"><select value={settings.cursorStyle} onChange={(event) => update('cursorStyle', event.target.value as TerminalSettings['cursorStyle'])}><option value="block">块</option><option value="bar">竖线</option><option value="underline">下划线</option></select></SettingControl>
           <SettingControl label="光标闪烁" hint="应用到全部会话"><input type="checkbox" checked={settings.cursorBlink} onChange={(event) => update('cursorBlink', event.target.checked)} /></SettingControl>
           <SettingControl label="滚动缓冲" hint="1,000～100,000 行"><input type="number" min="1000" max="100000" step="1000" value={settings.scrollback} onChange={(event) => update('scrollback', Number(event.target.value))} /></SettingControl>
+          <SettingControl label="选中自动复制" hint="鼠标选区完成时自动写入剪贴板"><input type="checkbox" checked={settings.copyOnSelect} onChange={(event) => update('copyOnSelect', event.target.checked)} /></SettingControl>
+          <SettingControl label="鼠标右键行为" hint="直接粘贴仍受多行/超长安全粘贴保护"><select value={settings.rightClickAction} onChange={(event) => update('rightClickAction', event.target.value as TerminalSettings['rightClickAction'])}><option value="menu">打开上下文菜单</option><option value="paste">直接粘贴剪贴板</option></select></SettingControl>
+          <SettingControl label="中键点击粘贴" hint="按下鼠标滚轮中键粘贴到当前终端"><input type="checkbox" checked={settings.middleClickPaste} onChange={(event) => update('middleClickPaste', event.target.checked)} /></SettingControl>
         </div>
-        <div className={`terminal-settings-preview terminal-theme-${settings.theme}`} style={{ fontFamily: settings.fontFamily, fontSize: settings.fontSize, lineHeight: settings.lineHeight }}><span>terminalt@preview</span> $ echo "设置预览"<br /><strong>设置预览</strong><i className={`preview-cursor ${settings.cursorBlink ? 'blink' : ''}`} /></div>
+        <div className={`terminal-settings-preview terminal-theme-${settings.theme}`} style={{ fontFamily: settings.fontFamily, fontSize: settings.fontSize, lineHeight: settings.lineHeight, backgroundColor: previewTheme.background, color: previewTheme.foreground }}><span>terminalt@preview</span> $ echo "设置预览"<br /><strong>设置预览</strong><i className={`preview-cursor ${settings.cursorBlink ? 'blink' : ''}`} style={{ backgroundColor: previewTheme.cursor }} /></div>
         <div className="architecture-note">
           <Icon name="server" />
           <div>
             <strong>设置已自动保存</strong>
             <span>终端设置保存在本机，不包含服务器或凭据信息。</span>
           </div>
+        </div>
+        </>}
+        {section === 'shortcuts' && <>
+        <header>
+          <span className="eyebrow">KEYBINDINGS</span>
+          <h2>快捷键与冲突保护</h2>
+          <p>禁止覆盖 Ctrl+C / Ctrl+W / Ctrl+R 等常用 Shell 控制键，防止工作区误拦截终端输入。</p>
+        </header>
+        {shortcutError && <div className="settings-error" role="alert">{shortcutError}</div>}
+        <div className="settings-card">
+          <SettingControl label="终端按键优先" hint="焦点位于终端内时，将非 Shift/Alt 控制键优先发送给远端 Shell">
+            <input type="checkbox" checked={settings.terminalPriorityShortcuts} onChange={(event) => update('terminalPriorityShortcuts', event.target.checked)} />
+          </SettingControl>
+          {SHORTCUT_ACTION_META.map((meta) => {
+            const recording = recordingAction === meta.action
+            return (
+              <div className="setting-row" key={meta.action}>
+                <span className="setting-icon"><Icon name="key" /></span>
+                <div><strong>{meta.label}</strong><span>{meta.hint}</span></div>
+                <div className="shortcut-recorder">
+                  <kbd>{settings.shortcuts[meta.action]}</kbd>
+                  <button
+                    type="button"
+                    className={recording ? 'recording' : undefined}
+                    onClick={() => { setShortcutError(undefined); setRecordingAction(recording ? undefined : meta.action) }}
+                  >
+                    {recording ? '请按键… (Esc 取消)' : '修改'}
+                  </button>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+        <div className="settings-actions-card shortcut-reset-row">
+          <button type="button" onClick={() => { setRecordingAction(undefined); applyShortcuts({ ...defaultShortcutBindings }) }}>恢复默认快捷键</button>
         </div>
         </>}
         {section === 'general' && <><header><span className="eyebrow">GENERAL</span><h2>通用与连接行为</h2><p>连接参数在新会话和手动重连时生效。</p></header><div className="settings-card">
@@ -547,11 +833,11 @@ function SettingsView({ currentVersion, settings, assets, error, onChange, onAss
         </div></>}
         {section === 'security' && <><header><span className="eyebrow">SECURITY & DATA</span><h2>历史、主机指纹与数据迁移</h2><p>导出不包含密码、口令、私钥内容或凭据引用。</p></header><div className="settings-card settings-actions-card">
           <button type="button" onClick={() => void exportAssets()}>导出连接配置</button><button type="button" onClick={() => void importAssets()}>导入连接配置</button>
-          <button type="button" onClick={() => { if (window.confirm('清除全部快速连接历史？')) void clearRecentTargets().then(onAssetsChanged) }}>清除最近历史（{assets?.recentTargets.length ?? 0}）</button>
-          <button className="danger" type="button" onClick={() => { if (window.confirm('清除全部主机指纹？下次连接将重新确认服务器身份。')) void clearHostKeys().then(() => setHostKeys([])) }}>清除全部指纹</button>
+          <button type="button" onClick={() => { void dialog.confirm({ title: '清除快速连接历史', message: '将清空最近快速连接记录，不影响已保存连接。', confirmLabel: '确认清除', danger: true }).then((ok) => { if (ok) void clearRecentTargets().then(onAssetsChanged) }) }}>清除最近历史（{assets?.recentTargets.length ?? 0}）</button>
+          <button className="danger" type="button" onClick={() => { void dialog.confirm({ title: '清除全部主机指纹', message: '清除后下次连接所有服务器都需要重新核对并确认主机密钥指纹。', confirmLabel: '确认清除', danger: true }).then((ok) => { if (ok) void clearHostKeys().then(() => setHostKeys([])) }) }}>清除全部指纹</button>
         </div><div className="settings-records">{hostKeys.map((record) => <div key={`${record.host}:${record.port}`}><strong>{record.host}:{record.port}</strong><span>{record.algorithm} · {record.fingerprintSha256} · {new Date(record.trustedAt).toLocaleString()}</span><button type="button" onClick={() => void deleteHostKey(record.host, record.port).then(() => listHostKeys().then(setHostKeys))}>删除</button></div>)}</div></>}
         {section === 'updates' && <UpdateSettings currentVersion={currentVersion} settings={settings} onChange={onChange} />}
-        {section === 'logs' && <><header><span className="eyebrow">DIAGNOSTICS</span><h2>诊断日志</h2><p>保留 7 天、最多 10 MB；不记录终端正文、密码或私钥内容。</p></header><div className="settings-card settings-actions-card"><span className="log-path">{logPath}</span><button type="button" onClick={() => void navigator.clipboard.writeText(logPath)}>复制日志位置</button><button type="button" onClick={async () => { const path = await save({ defaultPath: 'terminalt-diagnostics.log' }); if (path) setMessage(`已导出 ${(await exportDiagnostics(path)).files} 个日志文件`) }}>导出脱敏日志</button><button className="danger" type="button" onClick={() => { if (window.confirm('清除全部本地诊断日志？')) void clearDiagnostics().then(() => setMessage('诊断日志已清除')) }}>清除日志</button></div></>}
+        {section === 'logs' && <><header><span className="eyebrow">DIAGNOSTICS</span><h2>诊断日志</h2><p>保留 7 天、最多 10 MB；不记录终端正文、密码或私钥内容。</p></header><div className="settings-card settings-actions-card"><span className="log-path">{logPath}</span><button type="button" onClick={() => void navigator.clipboard.writeText(logPath)}>复制日志位置</button><button type="button" onClick={async () => { const path = await save({ defaultPath: 'terminalt-diagnostics.log' }); if (path) setMessage(`已导出 ${(await exportDiagnostics(path)).files} 个日志文件`) }}>导出脱敏日志</button><button className="danger" type="button" onClick={() => { void dialog.confirm({ title: '清除诊断日志', message: '将删除全部本地脱敏诊断日志文件。', confirmLabel: '确认清除', danger: true }).then((ok) => { if (ok) void clearDiagnostics().then(() => setMessage('诊断日志已清除')) }) }}>清除日志</button></div></>}
       </div>
     </section>
   )

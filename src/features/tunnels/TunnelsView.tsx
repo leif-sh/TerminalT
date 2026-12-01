@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import { useDialog } from '../../components/dialogContext'
 import type { ConnectionAssetSnapshot } from '../../domain/connection/types'
 import type { SessionState } from '../../domain/session/types'
 import type { SaveTunnelRequest, TunnelKind, TunnelProfile, TunnelRuntimeState } from '../../domain/tunnel/types'
@@ -16,6 +17,7 @@ const emptyDraft = (connectionId = ''): SaveTunnelRequest => ({
 })
 
 export function TunnelsView({ assets, sessions, onAssetsChanged }: Props) {
+  const dialog = useDialog()
   const [selectedId, setSelectedId] = useState<string>()
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState<SaveTunnelRequest>(() => emptyDraft())
@@ -52,7 +54,8 @@ export function TunnelsView({ assets, sessions, onAssetsChanged }: Props) {
       if (!draft.name.trim() || !draft.connectionId || !draft.bindHost.trim()) throw new Error('请完整填写名称、连接和监听地址')
       if (draft.kind !== 'dynamic' && (!draft.targetHost?.trim() || !draft.targetPort)) throw new Error('本地和远程转发必须填写目标地址与端口')
       const risky = draft.kind === 'remote' || !['127.0.0.1', '::1', 'localhost'].includes(draft.bindHost.trim().toLowerCase())
-      const request = { ...draft, allowNonLoopback: risky ? window.confirm('该规则可能向远端、局域网或公网暴露端口。确认继续保存？') : false }
+      const confirmed = risky ? await dialog.confirm({ title: '确认高风险隧道监听', message: '该规则可能向远端、局域网或公网暴露端口。请确认已评估防火墙与 GatewayPorts 策略。', confirmLabel: '确认保存', danger: true }) : false
+      const request = { ...draft, allowNonLoopback: confirmed }
       if (risky && !request.allowNonLoopback) return
       const saved = await saveTunnelProfile(request); await onAssetsChanged(); setSelectedId(saved.id); setEditing(false)
     } catch (cause) { setError(normalizeCommandError(cause).message) }
@@ -70,7 +73,7 @@ export function TunnelsView({ assets, sessions, onAssetsChanged }: Props) {
   const remove = async () => {
     if (!selected) return
     const consequence = active ? '运行中的隧道将先停止，现有转发连接会中断。' : '该操作不会删除关联 SSH 连接。'
-    if (!window.confirm(`删除隧道“${selected.name}”？${consequence}`)) return
+    if (!await dialog.confirm({ title: `删除隧道“${selected.name}”`, message: consequence, confirmLabel: '确认删除', danger: true })) return
     try {
       if (active) await stopTunnel(active.runtimeId)
       await deleteTunnelProfile(selected.id); setSelectedId(undefined); await onAssetsChanged(); setError(undefined)
