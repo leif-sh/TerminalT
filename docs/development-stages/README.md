@@ -21,7 +21,7 @@
 | 12 | [运维生产力](./STAGE_12_OPERATIONS_PRODUCTIVITY.md) | 支持快速命令、并发会话、监控和远程编辑 | 核心替代版 |
 | 13 | [终端核心体验、快捷键与全局命令面板](./STAGE_13_TERMINAL_EXPERIENCE_AND_SHORTCUTS.md) | WebGL/WebLinks/正则搜索、主题与环境色标、`Ctrl+K` 命令面板、可配置快捷键 | 控制台体验基线 |
 | 14 | [本地终端（ConPTY）与多后端会话抽象](./STAGE_14_LOCAL_TERMINAL_CONPTY.md) | 抽象 `SessionBackend`、PowerShell/CMD/Git Bash/WSL 本地终端与混合分屏 | 统一控制台 Beta |
-| 15 | [SSH 进阶协议与连接资产升级](../CONSOLE_TOOL_EVOLUTION_PLAN.md#43-阶段-15ssh-进阶协议与连接资产升级p0p1) | Agent 转发、启动命令、编码支持、密钥管理、`~/.ssh/config` 导入、树形分组与共享凭据 | 专业运维 Beta |
+| 15 | [SSH 进阶协议与连接资产升级](./STAGE_15_SSH_ADVANCED_AND_ASSETS.md) | Agent 转发、启动命令、编码支持、密钥管理、`~/.ssh/config` 导入、树形分组与共享凭据 | 专业运维 Beta |
 | 16 | [SFTP 深度工作流与现代远程编辑器](../CONSOLE_TOOL_EVOLUTION_PLAN.md#44-阶段-16sftp-深度工作流与现代远程编辑器p1) | 传输暂停/续传、交互式冲突确认、双栏/Follow CWD、CodeMirror 6 与外部编辑器联动 | 文件与编辑 RC |
 | 17 | [全维度监控、会话录制与批量运维增强](../CONSOLE_TOOL_EVOLUTION_PLAN.md#45-阶段-17全维度监控会话录制与批量运维增强p1) | CPU/磁盘/网络/进程监控、会话日志与 `.cast` 录制、高亮提醒、实时广播与批量 `exec` | 运维生产力 RC |
 | 18 | [桌面端高级窗口管理、国际化与扩展协议](../CONSOLE_TOOL_EVOLUTION_PLAN.md#46-阶段-18桌面端高级窗口管理国际化与扩展协议p2) | Zoom Pane、多窗口/托盘/Quake 热键、中英 i18n、串口/FIDO2/容器扩展 | 完整桌面控制台 |

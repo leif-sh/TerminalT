@@ -7,20 +7,29 @@ import type {
   TerminalSize,
 } from '../domain/session/types'
 import type {
-  ConnectionProgressPayload,
-  ConnectionRequest,
-  ConnectionTestResult,
-  HostKeyApproval,
-  HostKeyInspection,
+  AgentIdentityInfo,
+  AssetTransferSummary,
+  AuthenticationPromptPayload,
+  AuthenticationPromptResponse,
+  CommitSshConfigImportRequest,
   ConnectionAssetSnapshot,
   ConnectionGroup,
   ConnectionProfile,
+  ConnectionProgressPayload,
+  ConnectionRequest,
+  ConnectionTestResult,
+  DeployPublicKeyRequest,
+  DeployPublicKeyResult,
+  GenerateSshKeyRequest,
+  GeneratedSshKeyInfo,
+  HostKeyApproval,
+  HostKeyInspection,
+  IdentityProfile,
   SaveConnectionRequest,
+  SaveIdentityRequest,
+  SshConfigImportPreview,
+  SshConfigImportResult,
   StoredHostKeyRecord,
-  AssetTransferSummary,
-  AgentIdentityInfo,
-  AuthenticationPromptPayload,
-  AuthenticationPromptResponse,
 } from '../domain/connection/types'
 import type { TerminalSettings } from '../domain/terminal/settings'
 import type { WorkspaceSnapshot } from '../domain/workspace/types'
@@ -73,7 +82,7 @@ const previewAssetsKey = 'terminalt-preview-assets-v1'
 
 function emptyPreviewAssets(): ConnectionAssetSnapshot {
   const now = new Date().toISOString()
-  return { schemaVersion: 3, defaultGroupId: 'default', groups: [{ id: 'default', name: '默认分组', createdAt: now, updatedAt: now }], connections: [], recentTargets: [], tunnels: [] }
+  return { schemaVersion: 4, defaultGroupId: 'default', groups: [{ id: 'default', name: '默认分组', createdAt: now, updatedAt: now }], connections: [], recentTargets: [], tunnels: [], identities: [] }
 }
 
 function readPreviewAssets(): ConnectionAssetSnapshot {
@@ -174,12 +183,20 @@ export async function saveConnectionProfile(request: SaveConnectionRequest): Pro
     const assets = readPreviewAssets()
     const now = new Date().toISOString()
     const existing = assets.connections.find((item) => item.id === request.id)
+    const linkedIdentity = request.identityId ? (assets.identities ?? []).find((item) => item.id === request.identityId) : undefined
     const profile: ConnectionProfile = {
-      id: request.id ?? crypto.randomUUID(), name: request.name, host: request.host, port: request.port,
-      username: request.username, authType: request.authType,
-      credentialRef: request.rememberCredential && ['password', 'privateKey'].includes(request.authType) ? `TerminalT/preview/${request.id ?? 'new'}` : undefined,
-      privateKeyPath: request.privateKeyPath, groupId: request.groupId, note: request.note,
-      agentKeyFingerprint: request.agentKeyFingerprint,
+      id: request.id ?? crypto.randomUUID(),
+      name: request.name,
+      host: request.host,
+      port: request.port,
+      username: linkedIdentity ? linkedIdentity.username : request.username,
+      authType: linkedIdentity ? linkedIdentity.authType : request.authType,
+      credentialRef: !linkedIdentity && request.rememberCredential && ['password', 'privateKey'].includes(request.authType) ? `TerminalT/preview/${request.id ?? 'new'}` : undefined,
+      privateKeyPath: linkedIdentity ? linkedIdentity.privateKeyPath : request.privateKeyPath,
+      groupId: request.groupId,
+      note: request.note,
+      agentKeyFingerprint: linkedIdentity ? linkedIdentity.agentKeyFingerprint : request.agentKeyFingerprint,
+      identityId: linkedIdentity?.id,
       proxy: request.proxy ? {
         proxyType: request.proxy.proxyType,
         host: request.proxy.host,
@@ -189,8 +206,19 @@ export async function saveConnectionProfile(request: SaveConnectionRequest): Pro
       } : undefined,
       jumpHostIds: request.jumpHostIds,
       environmentTag: request.environmentTag,
-      timeoutSeconds: request.timeoutSeconds, lastConnectedAt: existing?.lastConnectedAt,
-      createdAt: existing?.createdAt ?? now, updatedAt: now,
+      tags: request.tags ?? [],
+      favorite: Boolean(request.favorite),
+      forwardAgent: Boolean(request.forwardAgent),
+      startupCommand: request.startupCommand,
+      termType: request.termType ?? 'xterm-256color',
+      sendEnv: request.sendEnv ?? [],
+      encoding: request.encoding ?? 'utf-8',
+      compression: Boolean(request.compression),
+      algorithmPolicy: request.algorithmPolicy ?? 'strict',
+      timeoutSeconds: request.timeoutSeconds,
+      lastConnectedAt: existing?.lastConnectedAt,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
     }
     assets.connections = assets.connections.filter((item) => item.id !== profile.id)
     assets.connections.push(profile)
@@ -198,6 +226,128 @@ export async function saveConnectionProfile(request: SaveConnectionRequest): Pro
     return profile
   }
   return invoke<ConnectionProfile>('save_connection_profile', { request })
+}
+
+export async function saveIdentityProfile(request: SaveIdentityRequest): Promise<IdentityProfile> {
+  if (!isTauriRuntime()) {
+    const assets = readPreviewAssets()
+    const now = new Date().toISOString()
+    const existing = (assets.identities ?? []).find((item) => item.id === request.id)
+    const id = request.id ?? crypto.randomUUID()
+    const identity: IdentityProfile = {
+      id,
+      name: request.name,
+      username: request.username,
+      authType: request.authType,
+      credentialRef: request.rememberCredential && ['password', 'privateKey'].includes(request.authType) ? `TerminalT/preview/identity/${id}` : undefined,
+      privateKeyPath: request.privateKeyPath,
+      agentKeyFingerprint: request.agentKeyFingerprint,
+      note: request.note,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    }
+    assets.identities = [...(assets.identities ?? []).filter((item) => item.id !== id), identity]
+    writePreviewAssets(assets)
+    return identity
+  }
+  return invoke<IdentityProfile>('save_identity_profile', { request })
+}
+
+export async function deleteIdentityProfile(identityId: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    const assets = readPreviewAssets()
+    if (assets.connections.some((item) => item.identityId === identityId)) throw new Error('该凭据模板正被连接配置引用')
+    assets.identities = (assets.identities ?? []).filter((item) => item.id !== identityId)
+    writePreviewAssets(assets)
+    return
+  }
+  await invoke('delete_identity_profile', { identityId })
+}
+
+export async function toggleConnectionFavorite(connectionId: string, favorite: boolean): Promise<ConnectionProfile> {
+  if (!isTauriRuntime()) {
+    const assets = readPreviewAssets()
+    const target = assets.connections.find((item) => item.id === connectionId)
+    if (!target) throw new Error('连接不存在')
+    target.favorite = favorite
+    target.updatedAt = new Date().toISOString()
+    writePreviewAssets(assets)
+    return target
+  }
+  return invoke<ConnectionProfile>('toggle_connection_favorite', { connectionId, favorite })
+}
+
+export async function moveConnectionsToGroup(connectionIds: string[], targetGroupId: string): Promise<number> {
+  if (!isTauriRuntime()) {
+    const assets = readPreviewAssets()
+    const selected = new Set(connectionIds)
+    let count = 0
+    assets.connections = assets.connections.map((item) => {
+      if (!selected.has(item.id)) return item
+      count += 1
+      return { ...item, groupId: targetGroupId, updatedAt: new Date().toISOString() }
+    })
+    writePreviewAssets(assets)
+    return count
+  }
+  return invoke<number>('move_connections_to_group', { connectionIds, targetGroupId })
+}
+
+export async function deleteConnectionsBatch(connectionIds: string[]): Promise<number> {
+  if (!isTauriRuntime()) {
+    const assets = readPreviewAssets()
+    const selected = new Set(connectionIds)
+    const before = assets.connections.length
+    assets.connections = assets.connections.filter((item) => !selected.has(item.id))
+    writePreviewAssets(assets)
+    return before - assets.connections.length
+  }
+  return invoke<number>('delete_connections_batch', { connectionIds })
+}
+
+export async function generateSshKey(request: GenerateSshKeyRequest): Promise<GeneratedSshKeyInfo> {
+  if (!isTauriRuntime()) {
+    return {
+      privateKeyPath: request.outputPath,
+      publicKeyPath: `${request.outputPath}.pub`,
+      algorithm: request.algorithm,
+      fingerprintSha256: 'SHA256:PreviewGeneratedKeyFingerprint',
+      publicKeyOpenssh: `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPreviewKey ${request.comment ?? 'terminalt@preview'}`,
+      encrypted: Boolean(request.passphrase),
+    }
+  }
+  return invoke<GeneratedSshKeyInfo>('generate_ssh_key', { request })
+}
+
+export async function deploySshPublicKey(request: DeployPublicKeyRequest): Promise<DeployPublicKeyResult> {
+  if (!isTauriRuntime()) {
+    return { remotePath: '/home/preview/.ssh/authorized_keys', fingerprintSha256: 'SHA256:PreviewDeployedKey', alreadyPresent: false }
+  }
+  return invoke<DeployPublicKeyResult>('deploy_ssh_public_key', { request })
+}
+
+export async function previewSshConfigImport(path?: string): Promise<SshConfigImportPreview> {
+  if (!isTauriRuntime()) {
+    return {
+      sourcePath: path || '~/.ssh/config (预览模拟)',
+      entries: [
+        {
+          alias: 'demo-prod', host: '10.0.1.10', port: 22, username: 'deploy', authType: 'privateKey',
+          privateKeyPath: '~/.ssh/id_ed25519', identityFileMissing: false, jumpHostAliases: ['demo-bastion'],
+          forwardAgent: false, compression: true, timeoutSeconds: 15, sendEnv: [], tunnels: [],
+        },
+      ],
+      warnings: [],
+    }
+  }
+  return invoke<SshConfigImportPreview>('preview_ssh_config_import', { path: path || null })
+}
+
+export async function commitSshConfigImport(request: CommitSshConfigImportRequest): Promise<SshConfigImportResult> {
+  if (!isTauriRuntime()) {
+    return { importedConnections: request.selectedAliases.length, overwrittenConnections: 0, skippedConnections: 0, importedTunnels: 0, warnings: [] }
+  }
+  return invoke<SshConfigImportResult>('commit_ssh_config_import', { request })
 }
 
 export async function copyConnectionProfile(connectionId: string): Promise<ConnectionProfile> {
@@ -274,13 +424,13 @@ export async function onTunnelStatus(handler: (payload: TunnelStatusPayload) => 
   return listen<TunnelStatusPayload>('tunnel-status', ({ payload }) => handler(payload))
 }
 
-export async function saveConnectionGroup(name: string, id?: string): Promise<ConnectionGroup> {
+export async function saveConnectionGroup(name: string, id?: string, parentGroupId?: string): Promise<ConnectionGroup> {
   if (!isTauriRuntime()) {
     const assets = readPreviewAssets(); const now = new Date().toISOString()
-    const group = { id: id ?? crypto.randomUUID(), name, createdAt: assets.groups.find((item) => item.id === id)?.createdAt ?? now, updatedAt: now }
+    const group: ConnectionGroup = { id: id ?? crypto.randomUUID(), name, parentGroupId: parentGroupId || undefined, createdAt: assets.groups.find((item) => item.id === id)?.createdAt ?? now, updatedAt: now }
     assets.groups = assets.groups.filter((item) => item.id !== group.id); assets.groups.push(group); writePreviewAssets(assets); return group
   }
-  return invoke<ConnectionGroup>('save_connection_group', { request: { id, name } })
+  return invoke<ConnectionGroup>('save_connection_group', { request: { id, name, parentGroupId: parentGroupId || null } })
 }
 
 export async function deleteConnectionGroup(groupId: string): Promise<void> {
@@ -381,7 +531,7 @@ export async function closeMockSession(sessionId: string): Promise<void> {
 
 export async function inspectSshHostKey(
   operationId: string,
-  request: Pick<ConnectionRequest, 'host' | 'port' | 'timeoutSeconds' | 'proxy'>,
+  request: Pick<ConnectionRequest, 'host' | 'port' | 'timeoutSeconds' | 'proxy' | 'compression' | 'algorithmPolicy'>,
 ): Promise<HostKeyInspection> {
   if (!isTauriRuntime()) {
     browserProgressHandlers.forEach((handler) => handler({
@@ -404,6 +554,8 @@ export async function inspectSshHostKey(
     port: request.port,
     timeoutSeconds: request.timeoutSeconds,
     proxy: request.proxy,
+    compression: request.compression ?? false,
+    algorithmPolicy: request.algorithmPolicy ?? 'strict',
   })
 }
 

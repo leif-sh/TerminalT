@@ -1,13 +1,16 @@
 import { describe, expect, it } from 'vitest'
 import {
+  buildGroupTree,
+  draftFromProfile,
+  filterConnections,
+  flattenGroupOptions,
+  getDescendantGroupIds,
   initialConnectionDraft,
+  parseQuickTarget,
   toConnectionRequest,
   toReconnectDraft,
-  validateConnectionDraft,
-  parseQuickTarget,
-  filterConnections,
   toSaveConnectionRequest,
-  draftFromProfile,
+  validateConnectionDraft,
 } from './types'
 
 describe('connection form', () => {
@@ -122,5 +125,69 @@ describe('connection form', () => {
       authType: 'password', groupId: 'default', timeoutSeconds: 15, environmentTag: 'staging',
       createdAt: '', updatedAt: '',
     }).environmentTag).toBe('staging')
+  })
+
+  it('builds group trees safely, detects descendants, and flattens labels', () => {
+    const groups = [
+      { id: 'default', name: '默认分组', createdAt: '', updatedAt: '' },
+      { id: 'prod', name: '生产', createdAt: '', updatedAt: '' },
+      { id: 'web', name: 'Web', parentGroupId: 'prod', createdAt: '', updatedAt: '' },
+      { id: 'edge', name: 'Edge', parentGroupId: 'web', createdAt: '', updatedAt: '' },
+      // cycle guard check
+      { id: 'cyc-a', name: 'CycleA', parentGroupId: 'cyc-b', createdAt: '', updatedAt: '' },
+      { id: 'cyc-b', name: 'CycleB', parentGroupId: 'cyc-a', createdAt: '', updatedAt: '' },
+    ]
+    const tree = buildGroupTree(groups)
+    expect(tree.find((node) => node.group.id === 'prod')?.children[0]?.children[0]?.group.id).toBe('edge')
+    expect([...getDescendantGroupIds(groups, 'prod')]).toEqual(['prod', 'web', 'edge'])
+    const options = flattenGroupOptions(groups, 'web')
+    expect(options.map((item) => item.label)).toContain('生产')
+    expect(options.map((item) => item.id)).not.toContain('web')
+    expect(options.map((item) => item.id)).not.toContain('edge')
+  })
+
+  it('skips per-connection credential requirements when linked to an identity template and validates advanced SSH options', () => {
+    const linked = {
+      ...initialConnectionDraft,
+      name: 'App',
+      host: 'app.example',
+      identityId: 'id-1',
+      forwardAgent: true,
+      startupCommand: 'cd /srv/app',
+      termType: 'xterm-256color',
+      sendEnv: [{ name: 'LANG', value: 'zh_CN.UTF-8' }],
+      encoding: 'gb18030' as const,
+      compression: true,
+      algorithmPolicy: 'compatible' as const,
+    }
+    expect(validateConnectionDraft(linked)).toEqual({})
+    const saveReq = toSaveConnectionRequest(linked)
+    expect(saveReq.identityId).toBe('id-1')
+    expect(saveReq.rememberCredential).toBe(false)
+    expect(saveReq.forwardAgent).toBe(true)
+    expect(saveReq.encoding).toBe('gb18030')
+
+    const badTerm = { ...linked, termType: 'bad;term' }
+    expect(validateConnectionDraft(badTerm).termType).toBeTruthy()
+    const badEnv = { ...linked, sendEnv: [{ name: '1BAD', value: 'x' }] }
+    expect(validateConnectionDraft(badEnv).sendEnv).toBeTruthy()
+  })
+
+  it('filters connections by tags and favorites', () => {
+    const profiles = [
+      {
+        id: '1', name: 'A', host: 'a.example', port: 22, username: 'ops',
+        authType: 'password' as const, groupId: 'default', timeoutSeconds: 15,
+        tags: ['k8s', 'prod-cn'], favorite: true, createdAt: '', updatedAt: '',
+      },
+      {
+        id: '2', name: 'B', host: 'b.example', port: 22, username: 'ops',
+        authType: 'password' as const, groupId: 'default', timeoutSeconds: 15,
+        tags: ['db'], favorite: false, createdAt: '', updatedAt: '',
+      },
+    ]
+    expect(filterConnections(profiles, '#k8s')).toHaveLength(1)
+    expect(filterConnections(profiles, 'fav')).toHaveLength(1)
+    expect(filterConnections(profiles, 'prod-cn')).toHaveLength(1)
   })
 })

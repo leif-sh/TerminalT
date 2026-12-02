@@ -5,8 +5,8 @@ use tokio::time::{self, Duration};
 
 use crate::error::AppError;
 use crate::models::{
-    RemoteDirectoryListing, RemoteTextFile, ServerMetricsSnapshot, TransferConflictPolicy,
-    TransferDirection, TransferTask, TunnelProfile, TunnelRuntimeState,
+    DeployPublicKeyResult, RemoteDirectoryListing, RemoteTextFile, ServerMetricsSnapshot,
+    TransferConflictPolicy, TransferDirection, TransferTask, TunnelProfile, TunnelRuntimeState,
 };
 
 #[derive(Debug)]
@@ -69,6 +69,11 @@ pub enum SessionCommand {
     StartTunnel {
         profile: TunnelProfile,
         response: oneshot::Sender<Result<TunnelRuntimeState, AppError>>,
+    },
+    DeployPublicKey {
+        public_key_line: String,
+        fingerprint_sha256: String,
+        response: oneshot::Sender<Result<DeployPublicKeyResult, AppError>>,
     },
     Close,
 }
@@ -444,6 +449,27 @@ impl SessionRegistry {
         let (response, receiver) = oneshot::channel();
         commands
             .send(SessionCommand::StartTunnel { profile, response })
+            .await
+            .map_err(|error| AppError::session_command_failed(error.to_string()))?;
+        receiver
+            .await
+            .map_err(|error| AppError::session_command_failed(error.to_string()))?
+    }
+
+    pub async fn deploy_public_key(
+        &self,
+        session_id: &str,
+        public_key_line: String,
+        fingerprint_sha256: String,
+    ) -> Result<DeployPublicKeyResult, AppError> {
+        let commands = self.ssh_commands(session_id)?;
+        let (response, receiver) = oneshot::channel();
+        commands
+            .send(SessionCommand::DeployPublicKey {
+                public_key_line,
+                fingerprint_sha256,
+                response,
+            })
             .await
             .map_err(|error| AppError::session_command_failed(error.to_string()))?;
         receiver

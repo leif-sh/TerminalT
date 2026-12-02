@@ -12,6 +12,8 @@ mod quick_commands;
 mod session;
 mod settings;
 mod ssh_client;
+mod ssh_config_import;
+mod ssh_keys;
 mod transfer_registry;
 mod tunnel;
 mod updater;
@@ -21,14 +23,17 @@ use chrono::Utc;
 use error::AppError;
 use models::{
     AgentIdentityInfo, AssetTransferSummary, AuthType, AuthenticationPromptResponse,
-    ConnectionAssetSnapshot, ConnectionGroup, ConnectionProfile, ConnectionProgressPayload,
-    ConnectionRequest, ConnectionTestResult, DetectedLocalShell, GroupNameRequest, HealthResponse,
-    HostKeyAction, HostKeyApproval, HostKeyInspection, HostKeyStatus, JumpHostRequest,
-    KeepaliveSettings, LocalProfileSnapshot, LocalTerminalProfile, ReconnectSavedSessionRequest,
-    RemoteDirectoryListing, SaveConnectionRequest, SaveLocalProfileRequest, SaveTunnelRequest,
+    CommitSshConfigImportRequest, ConnectionAssetSnapshot, ConnectionGroup, ConnectionProfile,
+    ConnectionProgressPayload, ConnectionRequest, ConnectionTestResult, DeployPublicKeyRequest,
+    DeployPublicKeyResult, DetectedLocalShell, GenerateSshKeyRequest, GeneratedSshKeyInfo,
+    GroupNameRequest, HealthResponse, HostKeyAction, HostKeyApproval, HostKeyInspection,
+    HostKeyStatus, IdentityProfile, JumpHostRequest, KeepaliveSettings, LocalProfileSnapshot,
+    LocalTerminalProfile, ReconnectSavedSessionRequest, RemoteDirectoryListing,
+    SaveConnectionRequest, SaveIdentityRequest, SaveLocalProfileRequest, SaveTunnelRequest,
     SavedSessionRequest, SessionBackendKind, SessionOutputPayload, SessionState, SessionStatus,
-    SessionStatusPayload, StartLocalSessionRequest, TransferConflictPolicy, TransferDirection,
-    TransferTask, TunnelProfile, TunnelRuntimeState, WindowState,
+    SessionStatusPayload, SshAlgorithmPolicy, SshConfigImportPreview, SshConfigImportResult,
+    StartLocalSessionRequest, TransferConflictPolicy, TransferDirection, TransferTask,
+    TunnelProfile, TunnelRuntimeState, WindowState,
 };
 use session::{OperationRegistry, SessionRegistry};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -268,6 +273,88 @@ fn delete_connection_profile(
     connection_id: String,
 ) -> Result<(), AppError> {
     store.delete_connection(&connection_id)
+}
+
+#[tauri::command]
+fn save_identity_profile(
+    store: State<'_, assets::AssetStore>,
+    request: SaveIdentityRequest,
+) -> Result<IdentityProfile, AppError> {
+    store.save_identity(request)
+}
+
+#[tauri::command]
+fn delete_identity_profile(
+    store: State<'_, assets::AssetStore>,
+    identity_id: String,
+) -> Result<(), AppError> {
+    store.delete_identity(&identity_id)
+}
+
+#[tauri::command]
+fn toggle_connection_favorite(
+    store: State<'_, assets::AssetStore>,
+    connection_id: String,
+    favorite: bool,
+) -> Result<ConnectionProfile, AppError> {
+    store.toggle_connection_favorite(&connection_id, favorite)
+}
+
+#[tauri::command]
+fn move_connections_to_group(
+    store: State<'_, assets::AssetStore>,
+    connection_ids: Vec<String>,
+    target_group_id: String,
+) -> Result<usize, AppError> {
+    store.move_connections_to_group(&connection_ids, &target_group_id)
+}
+
+#[tauri::command]
+fn delete_connections_batch(
+    store: State<'_, assets::AssetStore>,
+    connection_ids: Vec<String>,
+) -> Result<usize, AppError> {
+    store.delete_connections_batch(&connection_ids)
+}
+
+#[tauri::command]
+async fn generate_ssh_key(request: GenerateSshKeyRequest) -> Result<GeneratedSshKeyInfo, AppError> {
+    ssh_keys::generate_ssh_key(request).await
+}
+
+#[tauri::command]
+async fn deploy_ssh_public_key(
+    registry: State<'_, SessionRegistry>,
+    request: DeployPublicKeyRequest,
+) -> Result<DeployPublicKeyResult, AppError> {
+    let (public_key_line, fingerprint_sha256) = ssh_keys::load_and_validate_public_key(
+        request.public_key_path.as_deref(),
+        request.public_key_openssh.as_deref(),
+    )?;
+    registry
+        .deploy_public_key(&request.session_id, public_key_line, fingerprint_sha256)
+        .await
+}
+
+#[tauri::command]
+fn preview_ssh_config_import(
+    store: State<'_, assets::AssetStore>,
+    path: Option<String>,
+) -> Result<SshConfigImportPreview, AppError> {
+    let resolved = path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(std::path::Path::new);
+    ssh_config_import::preview_import(&store, resolved)
+}
+
+#[tauri::command]
+fn commit_ssh_config_import(
+    store: State<'_, assets::AssetStore>,
+    request: CommitSshConfigImportRequest,
+) -> Result<SshConfigImportResult, AppError> {
+    ssh_config_import::commit_import(&store, request)
 }
 
 #[tauri::command]
@@ -784,6 +871,7 @@ fn clear_completed_transfers(
     registry.clear_finished(&session_id)
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn inspect_ssh_host_key(
     app: AppHandle,
@@ -793,6 +881,8 @@ async fn inspect_ssh_host_key(
     port: u16,
     timeout_seconds: u64,
     proxy: Option<models::ProxyRequest>,
+    compression: Option<bool>,
+    algorithm_policy: Option<SshAlgorithmPolicy>,
 ) -> Result<HostKeyInspection, AppError> {
     let host = host.trim().to_owned();
     if host.is_empty() {
@@ -816,6 +906,8 @@ async fn inspect_ssh_host_key(
             time::Duration::from_secs(timeout_seconds),
             known_hosts_path,
             proxy.as_ref(),
+            compression.unwrap_or(false),
+            algorithm_policy.unwrap_or_default(),
         ) => result,
         _ = cancellation => Err(AppError::cancelled()),
     };
@@ -1265,7 +1357,7 @@ fn append_connection_pool_key(key: &mut String, request: &ConnectionRequest) {
 
     let _ = write!(
         key,
-        ":{}:{}:{}:{:?}:{:?}:{}:{}",
+        ":{}:{}:{}:{:?}:{:?}:{}:{}:{}:{}:{:?}",
         request.host,
         request.port,
         request.username,
@@ -1278,6 +1370,9 @@ fn append_connection_pool_key(key: &mut String, request: &ConnectionRequest) {
         )),
         request.keepalive_enabled,
         request.keepalive_seconds,
+        request.forward_agent,
+        request.compression,
+        request.algorithm_policy,
     );
 }
 
@@ -1436,6 +1531,15 @@ pub fn run() {
             save_connection_profile,
             copy_connection_profile,
             delete_connection_profile,
+            save_identity_profile,
+            delete_identity_profile,
+            toggle_connection_favorite,
+            move_connections_to_group,
+            delete_connections_batch,
+            generate_ssh_key,
+            deploy_ssh_public_key,
+            preview_ssh_config_import,
+            commit_ssh_config_import,
             save_tunnel_profile,
             copy_tunnel_profile,
             delete_tunnel_profile,

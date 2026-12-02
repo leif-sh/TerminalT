@@ -255,6 +255,30 @@ pub struct TransferProgressPayload {
     pub task: TransferTask,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum TerminalEncoding {
+    #[default]
+    Utf8,
+    Gbk,
+    Gb18030,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SshAlgorithmPolicy {
+    #[default]
+    Strict,
+    Compatible,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SendEnvEntry {
+    pub name: String,
+    pub value: String,
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionRequest {
@@ -279,6 +303,20 @@ pub struct ConnectionRequest {
     pub keepalive_enabled: bool,
     #[serde(default = "default_keepalive_seconds")]
     pub keepalive_seconds: u64,
+    #[serde(default)]
+    pub forward_agent: bool,
+    #[serde(default)]
+    pub startup_command: Option<String>,
+    #[serde(default = "default_term_type")]
+    pub term_type: String,
+    #[serde(default)]
+    pub send_env: Vec<SendEnvEntry>,
+    #[serde(default)]
+    pub encoding: TerminalEncoding,
+    #[serde(default)]
+    pub compression: bool,
+    #[serde(default)]
+    pub algorithm_policy: SshAlgorithmPolicy,
 }
 
 #[derive(Clone)]
@@ -292,6 +330,11 @@ impl ConnectionRequest {
         self.name = self.name.trim().to_owned();
         self.host = self.host.trim().to_owned();
         self.username = self.username.trim().to_owned();
+        self.term_type = if self.term_type.trim().is_empty() {
+            default_term_type()
+        } else {
+            self.term_type.trim().to_owned()
+        };
         if self.name.is_empty() || self.name.chars().count() > 64 {
             return Err("连接名称长度必须为 1～64 个字符");
         }
@@ -310,6 +353,32 @@ impl ConnectionRequest {
         if self.keepalive_enabled && !(5..=300).contains(&self.keepalive_seconds) {
             return Err("SSH keepalive 间隔必须为 5～300 秒");
         }
+        if !is_valid_term_type(&self.term_type) {
+            return Err("TERM 类型仅支持 1～64 个 ASCII 字母、数字或 . _ + -");
+        }
+        if let Some(command) = &mut self.startup_command {
+            let trimmed = command.trim();
+            if trimmed.is_empty() {
+                self.startup_command = None;
+            } else {
+                if trimmed.chars().count() > 2048 || trimmed.contains('\0') {
+                    return Err("启动命令长度不能超过 2048 个字符且不能包含空字符");
+                }
+                *command = trimmed.to_owned();
+            }
+        }
+        if self.send_env.len() > 32 {
+            return Err("环境变量数量不能超过 32 个");
+        }
+        for entry in &mut self.send_env {
+            entry.name = entry.name.trim().to_owned();
+            if !is_valid_env_name(&entry.name) {
+                return Err("环境变量名无效（仅支持字母、数字和下划线，且不能以数字开头）");
+            }
+            if entry.value.chars().count() > 512 || entry.value.contains(['\r', '\n', '\0']) {
+                return Err("环境变量值不能超过 512 个字符或包含换行/空字符");
+            }
+        }
         match self.auth_type {
             AuthType::Password if self.password.as_deref().unwrap_or_default().is_empty() => {
                 Err("请输入密码")
@@ -326,6 +395,28 @@ impl ConnectionRequest {
             _ => Ok(()),
         }
     }
+}
+
+pub fn default_term_type() -> String {
+    "xterm-256color".to_owned()
+}
+
+pub fn is_valid_term_type(term: &str) -> bool {
+    !term.is_empty()
+        && term.len() <= 64
+        && term
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-'))
+}
+
+pub fn is_valid_env_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
 }
 
 fn default_keepalive_enabled() -> bool {
@@ -428,9 +519,169 @@ pub struct AgentIdentityInfo {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct IdentityProfile {
+    pub id: String,
+    pub name: String,
+    pub username: String,
+    pub auth_type: AuthType,
+    pub credential_ref: Option<String>,
+    pub private_key_path: Option<String>,
+    #[serde(default)]
+    pub agent_key_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveIdentityRequest {
+    pub id: Option<String>,
+    pub name: String,
+    pub username: String,
+    pub auth_type: AuthType,
+    pub secret: Option<String>,
+    pub remember_credential: bool,
+    pub private_key_path: Option<String>,
+    pub agent_key_fingerprint: Option<String>,
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SshKeyAlgorithm {
+    Ed25519,
+    Rsa2048,
+    Rsa4096,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerateSshKeyRequest {
+    pub algorithm: SshKeyAlgorithm,
+    pub comment: Option<String>,
+    pub passphrase: Option<String>,
+    pub output_path: String,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeneratedSshKeyInfo {
+    pub private_key_path: String,
+    pub public_key_path: String,
+    pub algorithm: String,
+    pub fingerprint_sha256: String,
+    pub public_key_openssh: String,
+    pub encrypted: bool,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeployPublicKeyRequest {
+    pub session_id: String,
+    pub public_key_path: Option<String>,
+    pub public_key_openssh: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeployPublicKeyResult {
+    pub remote_path: String,
+    pub fingerprint_sha256: String,
+    pub already_present: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SshConfigImportConflictPolicy {
+    Skip,
+    Overwrite,
+    Rename,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshConfigImportWarning {
+    pub code: String,
+    pub line: usize,
+    pub host_alias: Option<String>,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshConfigImportTunnel {
+    pub name: String,
+    pub kind: TunnelKind,
+    pub bind_host: String,
+    pub bind_port: u16,
+    pub target_host: Option<String>,
+    pub target_port: Option<u16>,
+    pub non_loopback: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshConfigImportEntry {
+    pub alias: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub auth_type: AuthType,
+    pub private_key_path: Option<String>,
+    pub identity_file_missing: bool,
+    pub jump_host_aliases: Vec<String>,
+    pub forward_agent: bool,
+    pub compression: bool,
+    pub timeout_seconds: u64,
+    pub startup_command: Option<String>,
+    pub send_env: Vec<SendEnvEntry>,
+    pub tunnels: Vec<SshConfigImportTunnel>,
+    pub conflicts_with_connection_id: Option<String>,
+    pub conflicts_with_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshConfigImportPreview {
+    pub source_path: String,
+    pub entries: Vec<SshConfigImportEntry>,
+    pub warnings: Vec<SshConfigImportWarning>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitSshConfigImportRequest {
+    pub source_path: Option<String>,
+    pub selected_aliases: Vec<String>,
+    pub target_group_id: String,
+    pub conflict_policy: SshConfigImportConflictPolicy,
+    #[serde(default)]
+    pub allow_risky_forward_agent: bool,
+    #[serde(default)]
+    pub allow_non_loopback_tunnels: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshConfigImportResult {
+    pub imported_connections: usize,
+    pub overwritten_connections: usize,
+    pub skipped_connections: usize,
+    pub imported_tunnels: usize,
+    pub warnings: Vec<SshConfigImportWarning>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ConnectionGroup {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_group_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -448,12 +699,32 @@ pub struct ConnectionProfile {
     pub private_key_path: Option<String>,
     #[serde(default)]
     pub agent_key_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_id: Option<String>,
     #[serde(default)]
     pub proxy: Option<ProxyProfile>,
     #[serde(default)]
     pub jump_host_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub forward_agent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_command: Option<String>,
+    #[serde(default = "default_term_type")]
+    pub term_type: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub send_env: Vec<SendEnvEntry>,
+    #[serde(default)]
+    pub encoding: TerminalEncoding,
+    #[serde(default)]
+    pub compression: bool,
+    #[serde(default)]
+    pub algorithm_policy: SshAlgorithmPolicy,
     pub group_id: String,
     pub note: Option<String>,
     pub timeout_seconds: u64,
@@ -475,11 +746,31 @@ pub struct SaveConnectionRequest {
     pub remember_credential: bool,
     pub private_key_path: Option<String>,
     pub agent_key_fingerprint: Option<String>,
+    #[serde(default)]
+    pub identity_id: Option<String>,
     pub proxy: Option<SaveProxyRequest>,
     #[serde(default)]
     pub jump_host_ids: Vec<String>,
     #[serde(default)]
     pub environment_tag: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub forward_agent: bool,
+    #[serde(default)]
+    pub startup_command: Option<String>,
+    #[serde(default = "default_term_type")]
+    pub term_type: String,
+    #[serde(default)]
+    pub send_env: Vec<SendEnvEntry>,
+    #[serde(default)]
+    pub encoding: TerminalEncoding,
+    #[serde(default)]
+    pub compression: bool,
+    #[serde(default)]
+    pub algorithm_policy: SshAlgorithmPolicy,
     pub group_id: String,
     pub note: Option<String>,
     pub timeout_seconds: u64,
@@ -501,6 +792,8 @@ pub struct ConnectionAssetSnapshot {
     pub connections: Vec<ConnectionProfile>,
     pub recent_targets: Vec<RecentTarget>,
     pub tunnels: Vec<TunnelProfile>,
+    #[serde(default)]
+    pub identities: Vec<IdentityProfile>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -584,6 +877,8 @@ pub struct TunnelStatusPayload {
 pub struct AssetTransferSummary {
     pub connections: usize,
     pub groups: usize,
+    #[serde(default)]
+    pub identities: usize,
     pub duplicate_names: usize,
     pub regenerated_ids: usize,
     pub path: String,
@@ -604,6 +899,8 @@ pub struct WindowState {
 pub struct GroupNameRequest {
     pub id: Option<String>,
     pub name: String,
+    #[serde(default)]
+    pub parent_group_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -683,7 +980,7 @@ pub struct ConnectionProgressPayload {
 
 #[cfg(test)]
 mod tests {
-    use super::{AuthType, ConnectionRequest};
+    use super::{AuthType, ConnectionRequest, SendEnvEntry, SshAlgorithmPolicy, TerminalEncoding};
 
     fn request() -> ConnectionRequest {
         ConnectionRequest {
@@ -703,6 +1000,13 @@ mod tests {
             timeout_seconds: 15,
             keepalive_enabled: true,
             keepalive_seconds: 30,
+            forward_agent: false,
+            startup_command: None,
+            term_type: "xterm-256color".to_owned(),
+            send_env: Vec::new(),
+            encoding: TerminalEncoding::Utf8,
+            compression: false,
+            algorithm_policy: SshAlgorithmPolicy::Strict,
         }
     }
 
@@ -719,5 +1023,36 @@ mod tests {
         disabled.keepalive_enabled = false;
         disabled.keepalive_seconds = 0;
         assert!(disabled.validate().is_ok());
+    }
+
+    #[test]
+    fn term_type_startup_command_and_send_env_are_validated() {
+        let mut bad_term = request();
+        bad_term.term_type = "xterm;rm -rf".to_owned();
+        assert!(bad_term.validate().is_err());
+
+        let mut bad_env = request();
+        bad_env.send_env.push(SendEnvEntry {
+            name: "1BAD".to_owned(),
+            value: "ok".to_owned(),
+        });
+        assert!(bad_env.validate().is_err());
+
+        let mut bad_env_value = request();
+        bad_env_value.send_env.push(SendEnvEntry {
+            name: "LANG".to_owned(),
+            value: "zh_CN\nBAD".to_owned(),
+        });
+        assert!(bad_env_value.validate().is_err());
+
+        let mut valid = request();
+        valid.term_type = "xterm-256color".to_owned();
+        valid.startup_command = Some("  cd /srv/app  ".to_owned());
+        valid.send_env.push(SendEnvEntry {
+            name: "LC_ALL".to_owned(),
+            value: "en_US.UTF-8".to_owned(),
+        });
+        assert!(valid.validate().is_ok());
+        assert_eq!(valid.startup_command.as_deref(), Some("cd /srv/app"));
     }
 }

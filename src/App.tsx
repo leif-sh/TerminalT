@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import './App.css'
 import { Icon } from './components/Icon'
@@ -10,18 +10,21 @@ import { useWorkspaceShortcuts } from './features/workspace/useWorkspaceShortcut
 import { CommandPalette } from './features/command-palette/CommandPalette'
 import type { PaletteItem } from './features/command-palette/search'
 import { ConnectionDialog } from './features/connections/ConnectionDialog'
+import { IdentityManagerModal } from './features/connections/IdentityManagerModal'
+import { SshConfigImportModal } from './features/connections/SshConfigImportModal'
+import { SshKeyManagerModal } from './features/connections/SshKeyManagerModal'
 import { TunnelsView } from './features/tunnels/TunnelsView'
 import { UpdateSettings, UpdateStartupCheck } from './features/updates/UpdateSettings'
 import { LocalProfilesSettings } from './features/local/LocalProfilesSettings'
-import type { ConnectionAssetSnapshot, ConnectionDraft, ConnectionProfile, ConnectionRequest, HostKeyApproval, SaveConnectionRequest } from './domain/connection/types'
-import { ENVIRONMENT_TAG_META, draftFromProfile, filterConnections, initialConnectionDraft, parseQuickTarget, toReconnectDraft } from './domain/connection/types'
+import type { ConnectionAssetSnapshot, ConnectionDraft, ConnectionProfile, ConnectionRequest, GroupTreeNode, HostKeyApproval, SaveConnectionRequest } from './domain/connection/types'
+import { ENVIRONMENT_TAG_META, buildGroupTree, draftFromProfile, filterConnections, flattenGroupOptions, initialConnectionDraft, parseQuickTarget, toReconnectDraft } from './domain/connection/types'
 import { formatShellKindBadge, resolveDefaultLocalTarget, type DetectedLocalShell, type LocalProfileSnapshot } from './domain/local/types'
 import { renderQuickCommand, type QuickCommandSnapshot } from './domain/operations/types'
 import {
   clearDiagnostics, clearHostKeys, clearRecentTargets, copyConnectionProfile, deleteConnectionGroup, deleteConnectionProfile,
-  deleteHostKey, detectLocalShells, diagnosticsPath, exportConnectionAssets, exportDiagnostics, healthCheck, importConnectionAssets,
-  listConnectionAssets, listHostKeys, listLocalProfiles, loadQuickCommands, loadSettings, normalizeCommandError, recordRecentTarget,
-  saveConnectionGroup, saveConnectionProfile, saveSettings, type HealthResponse,
+  deleteConnectionsBatch, deleteHostKey, detectLocalShells, diagnosticsPath, exportConnectionAssets, exportDiagnostics, healthCheck, importConnectionAssets,
+  inspectSavedSshHostKey, listConnectionAssets, listHostKeys, listLocalProfiles, loadQuickCommands, loadSettings, moveConnectionsToGroup, normalizeCommandError, recordRecentTarget,
+  saveConnectionGroup, saveConnectionProfile, saveSettings, toggleConnectionFavorite, type HealthResponse,
   saveWindowState, writeSession,
 } from './lib/ipc'
 import { t } from './lib/i18n'
@@ -48,6 +51,9 @@ function App() {
   const [settingsError, setSettingsError] = useState<string>()
   const [chromeDrawerOpen, setChromeDrawerOpen] = useState(false)
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
+  const [identityModalOpen, setIdentityModalOpen] = useState(false)
+  const [sshKeyModalOpen, setSshKeyModalOpen] = useState(false)
+  const [sshConfigImportOpen, setSshConfigImportOpen] = useState(false)
   const [operationsOpen, setOperationsOpen] = useState(false)
   const [sftpToggleSignal, setSftpToggleSignal] = useState(0)
   const [quickCommands, setQuickCommands] = useState<QuickCommandSnapshot>({ schemaVersion: 1, groups: [], commands: [] })
@@ -67,6 +73,8 @@ function App() {
     cancelAutoReconnect,
   } = useSessionController(terminalSettings)
   const workspace = useWorkspaceController()
+  const workspaceRef = useRef(workspace)
+  workspaceRef.current = workspace
   const immersiveWorkspace = view === 'connections'
     && Object.values(workspace.runtime.sessionsByPane).some((sessionId) => sessions.some((session) => session.id === sessionId))
 
@@ -243,7 +251,7 @@ function App() {
 
   useWorkspaceShortcuts({
     enabled: view === 'connections',
-    dialogOpen: connectionDialogOpen || commandPaletteOpen,
+    dialogOpen: connectionDialogOpen || commandPaletteOpen || identityModalOpen || sshKeyModalOpen || sshConfigImportOpen,
     tabCount: workspace.snapshot.tabs.length,
     shortcuts: terminalSettings.shortcuts,
     terminalPriorityShortcuts: terminalSettings.terminalPriorityShortcuts,
@@ -325,7 +333,7 @@ function App() {
         title: profile.name,
         subtitle: `${profile.username}@${profile.host}:${profile.port}`,
         environmentTag: profile.environmentTag,
-        keywords: `${profile.note ?? ''} ${profile.host} ${profile.username}`,
+        keywords: `${profile.note ?? ''} ${profile.host} ${profile.username} ${(profile.tags ?? []).join(' ')}`,
         run: () => {
           setView('connections')
           setQuickSource(undefined)
@@ -372,6 +380,30 @@ function App() {
           setDialogDraft({ ...initialConnectionDraft, timeoutSeconds: terminalSettings.connectionTimeoutSeconds })
           setConnectionDialogOpen(true)
         },
+      },
+      {
+        id: 'action:open-identities',
+        kind: 'action',
+        title: '管理共享凭据与身份模板',
+        subtitle: '集中管理多主机复用的用户名与安全凭据',
+        keywords: 'identity credential template shared vault',
+        run: () => { setChromeDrawerOpen(false); setIdentityModalOpen(true) },
+      },
+      {
+        id: 'action:open-ssh-keys',
+        kind: 'action',
+        title: 'SSH 密钥生成与公钥部署',
+        subtitle: '生成 Ed25519/RSA 密钥或部署到已连接服务器',
+        keywords: 'ssh keygen keypair authorized_keys deploy',
+        run: () => { setChromeDrawerOpen(false); setSshKeyModalOpen(true) },
+      },
+      {
+        id: 'action:import-ssh-config',
+        kind: 'action',
+        title: '导入 ~/.ssh/config',
+        subtitle: '解析 OpenSSH 配置文件并预览导入主机与隧道',
+        keywords: 'ssh config import proxyjump',
+        run: () => { setChromeDrawerOpen(false); setSshConfigImportOpen(true) },
       },
       {
         id: 'action:split-h',
@@ -462,6 +494,69 @@ function App() {
     setConnectionDialogOpen(true)
   }
 
+  const batchConnect = async (profiles: ConnectionProfile[]) => {
+    const keepalive = {
+      enabled: terminalSettings.keepaliveEnabled,
+      seconds: terminalSettings.keepaliveSeconds,
+    }
+    const failures: string[] = []
+    let promptProfile: ConnectionProfile | undefined
+    for (const profile of profiles) {
+      if (profile.authType === 'keyboardInteractive') {
+        if (!promptProfile) promptProfile = profile
+        else failures.push(`${profile.name}: 需要交互认证确认`)
+        continue
+      }
+      try {
+        const hostKey = await inspectSavedSshHostKey(crypto.randomUUID(), profile.id, undefined, keepalive)
+        if (hostKey.status !== 'trusted') {
+          if (!promptProfile) promptProfile = profile
+          else failures.push(`${profile.name}: 主机密钥指纹需确认`)
+          continue
+        }
+        const approval: HostKeyApproval = {
+          fingerprintSha256: hostKey.fingerprintSha256,
+          action: 'useTrusted',
+        }
+        const session = await startSavedSession(
+          crypto.randomUUID(),
+          profile.id,
+          undefined,
+          approval,
+          toReconnectDraft(draftFromProfile(profile)),
+          keepalive,
+        )
+        const reference: RestorableSessionRef = {
+          connectionId: profile.id,
+          title: profile.name,
+          reconnect: {
+            enabled: terminalSettings.autoReconnectEnabled,
+            maxAttempts: terminalSettings.autoReconnectMaxAttempts,
+            baseDelaySeconds: terminalSettings.autoReconnectBaseDelaySeconds,
+          },
+        }
+        setView('connections')
+        workspaceRef.current.attachSession(session, reference)
+        await new Promise((resolve) => window.setTimeout(resolve, 0))
+      } catch (cause) {
+        failures.push(`${profile.name}: ${normalizeCommandError(cause).message}`)
+      }
+    }
+    await refreshAssets()
+    if (promptProfile) {
+      setQuickSource(undefined)
+      setDialogDraft(draftFromProfile(promptProfile))
+      setAutoConnectSaved(true)
+      setConnectionDialogOpen(true)
+    }
+    if (failures.length > 0) {
+      void dialog.alert({
+        title: '批量连接未全部完成',
+        message: failures.join('\n'),
+      })
+    }
+  }
+
   return (
     <main className={`app-shell${immersiveWorkspace ? ' immersive-workspace' : ''}${chromeDrawerOpen ? ' chrome-drawer-open' : ''}`}>
       {immersiveWorkspace && chromeDrawerOpen && <button className="chrome-drawer-backdrop" type="button" aria-label="关闭导航菜单" onClick={() => setChromeDrawerOpen(false)} />}
@@ -536,13 +631,20 @@ function App() {
                   await runAssetAction(() => deleteConnectionProfile(profile.id))
                 }
               }}
-              onCreateGroup={(name) => runAssetAction(() => saveConnectionGroup(name))}
-              onRenameGroup={(id, name) => runAssetAction(() => saveConnectionGroup(name, id))}
+              onCreateGroup={(name, parentGroupId) => runAssetAction(() => saveConnectionGroup(name, undefined, parentGroupId))}
+              onRenameGroup={(id, name, parentGroupId) => runAssetAction(() => saveConnectionGroup(name, id, parentGroupId))}
               onDeleteGroup={async (id, name) => {
-                if (await dialog.confirm({ title: `删除分组“${name}”`, message: '该分组内的连接将自动移入默认分组。', confirmLabel: '确认删除', danger: true })) {
+                if (await dialog.confirm({ title: `删除分组“${name}”`, message: '子分组将自动提升到上一级，组内连接将移入默认分组。', confirmLabel: '确认删除', danger: true })) {
                   await runAssetAction(() => deleteConnectionGroup(id))
                 }
               }}
+              onToggleFavorite={(id, favorite) => runAssetAction(() => toggleConnectionFavorite(id, favorite))}
+              onMoveConnections={(connectionIds, targetGroupId) => runAssetAction(() => moveConnectionsToGroup(connectionIds, targetGroupId))}
+              onBatchDelete={(connectionIds) => runAssetAction(() => deleteConnectionsBatch(connectionIds))}
+              onBatchConnect={(profiles) => { void batchConnect(profiles) }}
+              onOpenIdentities={() => setIdentityModalOpen(true)}
+              onOpenSshKeys={() => setSshKeyModalOpen(true)}
+              onOpenSshConfigImport={() => setSshConfigImportOpen(true)}
             />
             <WorkspaceView
               tabs={workspace.snapshot.tabs}
@@ -612,6 +714,9 @@ function App() {
             onRefreshLocalShells={refreshDetectedShells}
             onLocalProfilesChanged={setLocalProfiles}
             onOpenLocalSession={(profileId, title) => { void openLocalSession(profileId, title) }}
+            onOpenIdentities={() => setIdentityModalOpen(true)}
+            onOpenSshKeys={() => setSshKeyModalOpen(true)}
+            onOpenSshConfigImport={() => setSshConfigImportOpen(true)}
             onChange={(value) => void updateSettings(value)}
           />
         )}
@@ -627,6 +732,7 @@ function App() {
         initialDraft={dialogDraft}
         groups={assets?.groups}
         connections={assets?.connections}
+        identities={assets?.identities}
         onClose={closeConnectionDialog}
         onEditRequested={() => setAutoConnectSaved(false)}
         onSave={quickSource || reconnectTarget ? undefined : async (request: SaveConnectionRequest) => { await saveConnectionProfile(request); await refreshAssets() }}
@@ -691,6 +797,24 @@ function App() {
         shortcutHint={terminalSettings.shortcuts.commandPalette}
         onClose={() => setCommandPaletteOpen(false)}
       />
+      <IdentityManagerModal
+        open={identityModalOpen}
+        identities={assets?.identities ?? []}
+        onClose={() => setIdentityModalOpen(false)}
+        onChanged={refreshAssets}
+      />
+      <SshKeyManagerModal
+        open={sshKeyModalOpen}
+        sessions={sessions}
+        onClose={() => setSshKeyModalOpen(false)}
+      />
+      <SshConfigImportModal
+        open={sshConfigImportOpen}
+        groups={assets?.groups ?? []}
+        defaultGroupId={assets?.defaultGroupId ?? 'default'}
+        onClose={() => setSshConfigImportOpen(false)}
+        onImported={refreshAssets}
+      />
     </main>
   )
 }
@@ -711,19 +835,103 @@ interface ConnectionsPanelProps {
   onQuickConnection: (draft: ConnectionDraft, source: string) => void
   onCopy: (id: string) => Promise<void>
   onDelete: (profile: ConnectionProfile) => Promise<void>
-  onCreateGroup: (name: string) => Promise<void>
-  onRenameGroup: (id: string, name: string) => Promise<void>
+  onCreateGroup: (name: string, parentGroupId?: string) => Promise<void>
+  onRenameGroup: (id: string, name: string, parentGroupId?: string) => Promise<void>
   onDeleteGroup: (id: string, name: string) => Promise<void>
+  onToggleFavorite: (id: string, favorite: boolean) => Promise<void>
+  onMoveConnections: (connectionIds: string[], targetGroupId: string) => Promise<void>
+  onBatchDelete: (connectionIds: string[]) => Promise<void>
+  onBatchConnect: (profiles: ConnectionProfile[]) => void
+  onOpenIdentities: () => void
+  onOpenSshKeys: () => void
+  onOpenSshConfigImport: () => void
 }
 
-function ConnectionsPanel({ assets, detectedLocalShells, localProfiles, activeSessionTitles, commandPaletteShortcut, error, onOpenCommandPalette, onOpenLocalSession, onManageLocalProfiles, onNewConnection, onOpenConnection, onConnectConnection, onQuickConnection, onCopy, onDelete, onCreateGroup, onRenameGroup, onDeleteGroup }: ConnectionsPanelProps) {
+function ConnectionsPanel({
+  assets,
+  detectedLocalShells,
+  localProfiles,
+  activeSessionTitles,
+  commandPaletteShortcut,
+  error,
+  onOpenCommandPalette,
+  onOpenLocalSession,
+  onManageLocalProfiles,
+  onNewConnection,
+  onOpenConnection,
+  onConnectConnection,
+  onQuickConnection,
+  onCopy,
+  onDelete,
+  onCreateGroup,
+  onRenameGroup,
+  onDeleteGroup,
+  onToggleFavorite,
+  onMoveConnections,
+  onBatchDelete,
+  onBatchConnect,
+  onOpenIdentities,
+  onOpenSshKeys,
+  onOpenSshConfigImport,
+}: ConnectionsPanelProps) {
   const dialog = useDialog()
   const [query, setQuery] = useState('')
   const [quickTarget, setQuickTarget] = useState('')
   const [quickError, setQuickError] = useState<string>()
   const [groupName, setGroupName] = useState('')
   const [selectedId, setSelectedId] = useState<string>()
-  const filteredIds = new Set(filterConnections(assets?.connections ?? [], query).map((profile) => profile.id))
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set())
+  const [draggedConnectionId, setDraggedConnectionId] = useState<string>()
+  const [dragOverGroupId, setDragOverGroupId] = useState<string>()
+  const [batchMode, setBatchMode] = useState(false)
+  const [selectedBatchIds, setSelectedBatchIds] = useState<Set<string>>(() => new Set())
+  const [batchTargetGroupId, setBatchTargetGroupId] = useState(assets?.defaultGroupId ?? 'default')
+
+  useEffect(() => {
+    if (!assets) return
+    if (!assets.groups.some((group) => group.id === batchTargetGroupId)) {
+      setBatchTargetGroupId(assets.defaultGroupId)
+    }
+    setSelectedBatchIds((current) => {
+      const valid = new Set(assets.connections.map((item) => item.id))
+      const next = new Set([...current].filter((id) => valid.has(id)))
+      return next.size === current.size ? current : next
+    })
+  }, [assets, batchTargetGroupId])
+
+  const filteredConnections = useMemo(
+    () => filterConnections(assets?.connections ?? [], query),
+    [assets?.connections, query],
+  )
+  const filteredIds = useMemo(
+    () => new Set(filteredConnections.map((profile) => profile.id)),
+    [filteredConnections],
+  )
+  const groupTree = useMemo(() => buildGroupTree(assets?.groups ?? []), [assets?.groups])
+  const groupOptions = useMemo(() => flattenGroupOptions(assets?.groups ?? []), [assets?.groups])
+  const identityNames = useMemo(
+    () => new Map((assets?.identities ?? []).map((identity) => [identity.id, identity.name])),
+    [assets?.identities],
+  )
+  const connectionsByGroup = useMemo(() => {
+    const map = new Map<string, ConnectionProfile[]>()
+    for (const profile of assets?.connections ?? []) {
+      if (!filteredIds.has(profile.id)) continue
+      const bucket = map.get(profile.groupId) ?? []
+      bucket.push(profile)
+      map.set(profile.groupId, bucket)
+    }
+    for (const bucket of map.values()) {
+      bucket.sort((a, b) => Number(Boolean(b.favorite)) - Number(Boolean(a.favorite)) || a.name.localeCompare(b.name, 'zh-CN'))
+    }
+    return map
+  }, [assets?.connections, filteredIds])
+
+  const hasSubtreeMatches = useCallback((node: GroupTreeNode): boolean => {
+    if ((connectionsByGroup.get(node.group.id)?.length ?? 0) > 0) return true
+    return node.children.some((child) => hasSubtreeMatches(child))
+  }, [connectionsByGroup])
+
   const openQuick = () => {
     try {
       const parsed = parseQuickTarget(quickTarget)
@@ -733,6 +941,186 @@ function ConnectionsPanel({ assets, detectedLocalShells, localProfiles, activeSe
       setQuickError(cause instanceof Error ? cause.message : String(cause))
     }
   }
+
+  const toggleGroupCollapsed = (groupId: string) => {
+    setCollapsedGroups((current) => {
+      const next = new Set(current)
+      if (next.has(groupId)) next.delete(groupId)
+      else next.add(groupId)
+      return next
+    })
+  }
+
+  const toggleBatchItem = (id: string) => {
+    setSelectedBatchIds((current) => {
+      const next = new Set(current)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const renderGroupNode = (node: GroupTreeNode): ReactNode => {
+    const { group } = node
+    if (query.trim() && !hasSubtreeMatches(node)) return null
+    const profiles = connectionsByGroup.get(group.id) ?? []
+    const isCollapsed = collapsedGroups.has(group.id) && !query.trim()
+    const isDropTarget = dragOverGroupId === group.id
+    return (
+      <section className="connection-group" key={group.id}>
+        <div
+          className={`group-heading${isDropTarget ? ' group-drop-target' : ''}`}
+          style={{ paddingLeft: `${node.depth * 14}px` }}
+          onDragOver={(event) => {
+            if (batchMode) return
+            event.preventDefault()
+            setDragOverGroupId(group.id)
+          }}
+          onDragLeave={() => {
+            if (dragOverGroupId === group.id) setDragOverGroupId(undefined)
+          }}
+          onDrop={(event) => {
+            if (batchMode) return
+            event.preventDefault()
+            const droppedId = event.dataTransfer.getData('text/plain') || draggedConnectionId
+            setDragOverGroupId(undefined)
+            setDraggedConnectionId(undefined)
+            if (droppedId) void onMoveConnections([droppedId], group.id)
+          }}
+        >
+          <button
+            type="button"
+            className="group-collapse-toggle"
+            aria-label={`${isCollapsed ? '展开' : '折叠'}${group.name}`}
+            onClick={() => toggleGroupCollapsed(group.id)}
+          >
+            <Icon name="chevron" />
+            <span>{group.name}</span>
+          </button>
+          <span className="group-tools">
+            <span className="count-badge">{profiles.length}</span>
+            <button
+              type="button"
+              aria-label={`在${group.name}下新建子分组`}
+              title="新建子分组"
+              onClick={() => {
+                void dialog.prompt({
+                  title: `在“${group.name}”下新建子分组`,
+                  placeholder: '输入子分组名称',
+                  maxLength: 64,
+                }).then((name) => {
+                  if (name) void onCreateGroup(name, group.id)
+                })
+              }}
+            >+</button>
+            {assets && group.id !== assets.defaultGroupId && (
+              <>
+                <button
+                  type="button"
+                  aria-label={`重命名${group.name}`}
+                  onClick={() => {
+                    void dialog.prompt({
+                      title: '重命名分组',
+                      initialValue: group.name,
+                      placeholder: '输入新的分组名称',
+                      maxLength: 64,
+                    }).then((name) => {
+                      if (name) void onRenameGroup(group.id, name, group.parentGroupId)
+                    })
+                  }}
+                >✎</button>
+                <button type="button" aria-label={`删除${group.name}`} onClick={() => void onDeleteGroup(group.id, group.name)}>×</button>
+              </>
+            )}
+          </span>
+        </div>
+        {!isCollapsed && (
+          <>
+            {profiles.map((profile) => {
+              const env = profile.environmentTag ? ENVIRONMENT_TAG_META[profile.environmentTag] : undefined
+              const identityName = profile.identityId ? identityNames.get(profile.identityId) : undefined
+              const tags = (profile.tags ?? []).slice(0, 3)
+              const checked = selectedBatchIds.has(profile.id)
+              return (
+                <article
+                  className={`${selectedId === profile.id ? 'connection-list-item selected' : 'connection-list-item'}${profile.environmentTag ? ` env-border-${profile.environmentTag}` : ''}${draggedConnectionId === profile.id ? ' dragging' : ''}`}
+                  style={{ marginLeft: `${Math.min(node.depth, 4) * 10}px` }}
+                  key={profile.id}
+                  draggable={!batchMode}
+                  onDragStart={(event) => {
+                    if (batchMode) return
+                    event.dataTransfer.effectAllowed = 'move'
+                    event.dataTransfer.setData('text/plain', profile.id)
+                    setDraggedConnectionId(profile.id)
+                  }}
+                  onDragEnd={() => {
+                    setDraggedConnectionId(undefined)
+                    setDragOverGroupId(undefined)
+                  }}
+                  onDoubleClick={() => {
+                    if (!batchMode) onConnectConnection(profile)
+                  }}
+                >
+                  {batchMode ? (
+                    <input
+                      className="batch-checkbox"
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleBatchItem(profile.id)}
+                      aria-label={`选择${profile.name}`}
+                    />
+                  ) : (
+                    <span className="connection-list-icon"><Icon name="server" /></span>
+                  )}
+                  <button
+                    className="connection-main"
+                    type="button"
+                    onClick={() => {
+                      if (batchMode) toggleBatchItem(profile.id)
+                      else setSelectedId(profile.id)
+                    }}
+                  >
+                    <strong>
+                      <span className={`status-dot ${activeSessionTitles.has(profile.name) ? 'online' : ''}`} />
+                      {profile.name}
+                      {env && <span className={`env-badge env-${profile.environmentTag}`}><i aria-hidden="true" />{env.shortLabel}</span>}
+                      {identityName && <span className="identity-pill" title={`复用凭据模板: ${identityName}`}>{identityName}</span>}
+                    </strong>
+                    <span>{profile.username}@{profile.host}:{profile.port}</span>
+                    {tags.length > 0 && (
+                      <span className="conn-tags">
+                        {tags.map((tag) => <span className="conn-tag" key={tag}>#{tag}</span>)}
+                      </span>
+                    )}
+                  </button>
+                  <div className="connection-actions" onDoubleClick={(event) => event.stopPropagation()}>
+                    <button
+                      type="button"
+                      className={profile.favorite ? 'favorite-btn active' : 'favorite-btn'}
+                      onClick={() => void onToggleFavorite(profile.id, !profile.favorite)}
+                      aria-label={profile.favorite ? `取消收藏${profile.name}` : `收藏${profile.name}`}
+                      title={profile.favorite ? '取消收藏' : '设为常用收藏'}
+                    >{profile.favorite ? '★' : '☆'}</button>
+                    <button type="button" onClick={() => onOpenConnection(profile)} aria-label={`编辑${profile.name}`}>✎</button>
+                    <button type="button" onClick={() => void onCopy(profile.id)} aria-label={`复制${profile.name}`}>⧉</button>
+                    <button type="button" onClick={() => void onDelete(profile)} aria-label={`删除${profile.name}`}>×</button>
+                  </div>
+                </article>
+              )
+            })}
+            {node.children.length > 0 && (
+              <div className="group-tree-children">
+                {node.children.map((child) => renderGroupNode(child))}
+              </div>
+            )}
+          </>
+        )}
+      </section>
+    )
+  }
+
+  const selectedBatchProfiles = (assets?.connections ?? []).filter((profile) => selectedBatchIds.has(profile.id))
+
   return (
     <aside className="connections-panel" aria-label={t('connectionCenter')}>
       <header className="panel-header">
@@ -752,6 +1140,66 @@ function ConnectionsPanel({ assets, detectedLocalShells, localProfiles, activeSe
           <kbd>{commandPaletteShortcut}</kbd>
         </button>
       </label>
+
+      <div className="asset-tools-bar" role="toolbar" aria-label="连接资产工具">
+        <button type="button" onClick={onOpenSshConfigImport}>导入 Config</button>
+        <button type="button" onClick={onOpenIdentities}>凭据模板</button>
+        <button type="button" onClick={onOpenSshKeys}>SSH 密钥</button>
+        <button
+          type="button"
+          className={batchMode ? 'active' : undefined}
+          onClick={() => {
+            setBatchMode((current) => !current)
+            setSelectedBatchIds(new Set())
+          }}
+        >{batchMode ? '退出多选' : '多选'}</button>
+      </div>
+
+      {batchMode && (
+        <div className="batch-bar">
+          <span>已选 {selectedBatchProfiles.length} 项</span>
+          <div className="batch-actions">
+            <button
+              type="button"
+              disabled={selectedBatchProfiles.length === 0}
+              onClick={() => onBatchConnect(selectedBatchProfiles)}
+            >批量连接</button>
+            <select
+              aria-label="批量移动到分组"
+              value={batchTargetGroupId}
+              onChange={(event) => setBatchTargetGroupId(event.target.value)}
+            >
+              {groupOptions.map((opt) => (
+                <option key={opt.id} value={opt.id}>{opt.label}</option>
+              ))}
+            </select>
+            <button
+              type="button"
+              disabled={selectedBatchIds.size === 0 || !batchTargetGroupId}
+              onClick={() => {
+                void onMoveConnections([...selectedBatchIds], batchTargetGroupId)
+                setSelectedBatchIds(new Set())
+              }}
+            >移动</button>
+            <button
+              type="button"
+              className="danger"
+              disabled={selectedBatchIds.size === 0}
+              onClick={async () => {
+                if (await dialog.confirm({
+                  title: `批量删除 ${selectedBatchIds.size} 个连接`,
+                  message: '已建立的会话不会关闭，本地私钥文件不会被删除。',
+                  confirmLabel: '确认删除',
+                  danger: true,
+                })) {
+                  await onBatchDelete([...selectedBatchIds])
+                  setSelectedBatchIds(new Set())
+                }
+              }}
+            >删除</button>
+          </div>
+        </div>
+      )}
 
       <section className="local-quick-panel" aria-label="本地终端快捷入口">
         <div className="local-quick-head">
@@ -782,28 +1230,11 @@ function ConnectionsPanel({ assets, detectedLocalShells, localProfiles, activeSe
 
       {error && <div className="inline-error" role="alert">{error}</div>}
       <div className="group-create">
-        <input value={groupName} onChange={(event) => setGroupName(event.target.value)} placeholder="新建分组" maxLength={64} />
+        <input value={groupName} onChange={(event) => setGroupName(event.target.value)} placeholder="新建根分组" maxLength={64} />
         <button type="button" onClick={() => { if (groupName.trim()) { void onCreateGroup(groupName.trim()); setGroupName('') } }}><Icon name="plus" /></button>
       </div>
 
-      {assets?.groups.map((group) => {
-        const profiles = assets.connections.filter((profile) => profile.groupId === group.id && filteredIds.has(profile.id))
-        if (query.trim() && profiles.length === 0) return null
-        return <section className="connection-group" key={group.id}>
-          <div className="group-heading">
-            <span><Icon name="chevron" />{group.name}</span>
-            <span className="group-tools"><span className="count-badge">{profiles.length}</span>{group.id !== assets.defaultGroupId && <><button type="button" aria-label={`重命名${group.name}`} onClick={() => { void dialog.prompt({ title: '重命名分组', initialValue: group.name, placeholder: '输入新的分组名称', maxLength: 64 }).then((name) => { if (name) void onRenameGroup(group.id, name) }) }}>✎</button><button type="button" aria-label={`删除${group.name}`} onClick={() => void onDeleteGroup(group.id, group.name)}>×</button></>}</span>
-          </div>
-          {profiles.map((profile) => {
-            const env = profile.environmentTag ? ENVIRONMENT_TAG_META[profile.environmentTag] : undefined
-            return <article className={`${selectedId === profile.id ? 'connection-list-item selected' : 'connection-list-item'}${profile.environmentTag ? ` env-border-${profile.environmentTag}` : ''}`} key={profile.id} onDoubleClick={() => onConnectConnection(profile)}>
-              <span className="connection-list-icon"><Icon name="server" /></span>
-              <button className="connection-main" type="button" onClick={() => setSelectedId(profile.id)}><strong><span className={`status-dot ${activeSessionTitles.has(profile.name) ? 'online' : ''}`} />{profile.name}{env && <span className={`env-badge env-${profile.environmentTag}`}><i aria-hidden="true" />{env.shortLabel}</span>}</strong><span>{profile.username}@{profile.host}:{profile.port}</span></button>
-              <div className="connection-actions" onDoubleClick={(event) => event.stopPropagation()}><button type="button" onClick={() => onOpenConnection(profile)} aria-label={`编辑${profile.name}`}>✎</button><button type="button" onClick={() => void onCopy(profile.id)} aria-label={`复制${profile.name}`}>⧉</button><button type="button" onClick={() => void onDelete(profile)} aria-label={`删除${profile.name}`}>×</button></div>
-            </article>
-          })}
-        </section>
-      })}
+      {groupTree.map((node) => renderGroupNode(node))}
 
       {(!assets || assets.connections.length === 0) && <div className="empty-list">
         <div className="empty-icon"><Icon name="server" /></div>
@@ -827,7 +1258,7 @@ function ConnectionsPanel({ assets, detectedLocalShells, localProfiles, activeSe
 
 type SettingsSection = 'general' | 'terminal' | 'local' | 'shortcuts' | 'security' | 'updates' | 'logs'
 
-function SettingsView({ currentVersion, settings, assets, detectedLocalShells, localProfiles, error, requestedSection, onSectionHandled, onChange, onAssetsChanged, onRefreshLocalShells, onLocalProfilesChanged, onOpenLocalSession }: { currentVersion: string; settings: TerminalSettings; assets?: ConnectionAssetSnapshot; detectedLocalShells: DetectedLocalShell[]; localProfiles: LocalProfileSnapshot; error?: string; requestedSection?: SettingsSection; onSectionHandled?: () => void; onChange: (settings: TerminalSettings) => void; onAssetsChanged: () => Promise<void>; onRefreshLocalShells: () => Promise<void>; onLocalProfilesChanged: (snapshot: LocalProfileSnapshot) => void; onOpenLocalSession: (profileId?: string, title?: string) => void }) {
+function SettingsView({ currentVersion, settings, assets, detectedLocalShells, localProfiles, error, requestedSection, onSectionHandled, onChange, onAssetsChanged, onRefreshLocalShells, onLocalProfilesChanged, onOpenLocalSession, onOpenIdentities, onOpenSshKeys, onOpenSshConfigImport }: { currentVersion: string; settings: TerminalSettings; assets?: ConnectionAssetSnapshot; detectedLocalShells: DetectedLocalShell[]; localProfiles: LocalProfileSnapshot; error?: string; requestedSection?: SettingsSection; onSectionHandled?: () => void; onChange: (settings: TerminalSettings) => void; onAssetsChanged: () => Promise<void>; onRefreshLocalShells: () => Promise<void>; onLocalProfilesChanged: (snapshot: LocalProfileSnapshot) => void; onOpenLocalSession: (profileId?: string, title?: string) => void; onOpenIdentities: () => void; onOpenSshKeys: () => void; onOpenSshConfigImport: () => void }) {
   const dialog = useDialog()
   const [section, setSection] = useState<SettingsSection>('terminal')
   const [hostKeys, setHostKeys] = useState<Awaited<ReturnType<typeof listHostKeys>>>([])
@@ -994,6 +1425,9 @@ function SettingsView({ currentVersion, settings, assets, detectedLocalShells, l
         </div></>}
         {section === 'security' && <><header><span className="eyebrow">SECURITY & DATA</span><h2>历史、主机指纹与数据迁移</h2><p>导出不包含密码、口令、私钥内容或凭据引用。</p></header><div className="settings-card settings-actions-card">
           <button type="button" onClick={() => void exportAssets()}>导出连接配置</button><button type="button" onClick={() => void importAssets()}>导入连接配置</button>
+          <button type="button" onClick={onOpenSshConfigImport}>导入 ~/.ssh/config</button>
+          <button type="button" onClick={onOpenIdentities}>管理凭据模板（{assets?.identities?.length ?? 0}）</button>
+          <button type="button" onClick={onOpenSshKeys}>SSH 密钥生成与公钥部署</button>
           <button type="button" onClick={() => { void dialog.confirm({ title: '清除快速连接历史', message: '将清空最近快速连接记录，不影响已保存连接。', confirmLabel: '确认清除', danger: true }).then((ok) => { if (ok) void clearRecentTargets().then(onAssetsChanged) }) }}>清除最近历史（{assets?.recentTargets.length ?? 0}）</button>
           <button className="danger" type="button" onClick={() => { void dialog.confirm({ title: '清除全部主机指纹', message: '清除后下次连接所有服务器都需要重新核对并确认主机密钥指纹。', confirmLabel: '确认清除', danger: true }).then((ok) => { if (ok) void clearHostKeys().then(() => setHostKeys([])) }) }}>清除全部指纹</button>
         </div><div className="settings-records">{hostKeys.map((record) => <div key={`${record.host}:${record.port}`}><strong>{record.host}:{record.port}</strong><span>{record.algorithm} · {record.fingerprintSha256} · {new Date(record.trustedAt).toLocaleString()}</span><button type="button" onClick={() => void deleteHostKey(record.host, record.port).then(() => listHostKeys().then(setHostKeys))}>删除</button></div>)}</div></>}

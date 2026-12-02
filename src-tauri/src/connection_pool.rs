@@ -9,11 +9,16 @@ use std::{
 
 use russh::{client, Disconnect};
 
-use crate::{error::AppError, ssh_client::VerifiedHandler, tunnel::RemoteForwardTable};
+use crate::{
+    error::AppError,
+    ssh_client::{AgentForwardState, VerifiedHandler},
+    tunnel::RemoteForwardTable,
+};
 
 pub(crate) struct PooledConnection {
     handle: Arc<client::Handle<VerifiedHandler>>,
     remote_forwards: RemoteForwardTable,
+    agent_forward: Arc<AgentForwardState>,
     upstream: Mutex<Vec<client::Handle<VerifiedHandler>>>,
     closing: AtomicBool,
     lease_count: AtomicUsize,
@@ -23,11 +28,13 @@ impl PooledConnection {
     pub fn new(
         handle: client::Handle<VerifiedHandler>,
         remote_forwards: RemoteForwardTable,
+        agent_forward: Arc<AgentForwardState>,
         upstream: Vec<client::Handle<VerifiedHandler>>,
     ) -> Self {
         Self {
             handle: Arc::new(handle),
             remote_forwards,
+            agent_forward,
             upstream: Mutex::new(upstream),
             closing: AtomicBool::new(false),
             lease_count: AtomicUsize::new(0),
@@ -38,6 +45,7 @@ impl PooledConnection {
         if self.closing.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.agent_forward.shutdown();
         let _ = self
             .handle
             .disconnect(Disconnect::ByApplication, reason, "")

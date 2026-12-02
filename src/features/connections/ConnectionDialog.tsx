@@ -3,22 +3,26 @@ import { homeDir, join } from '@tauri-apps/api/path'
 import { open } from '@tauri-apps/plugin-dialog'
 import { Icon } from '../../components/Icon'
 import type {
+  AgentIdentityInfo,
+  AuthenticationPromptPayload,
   ConnectionDraft,
   ConnectionFormErrors,
   ConnectionGroup,
+  ConnectionProfile,
   ConnectionRequest,
   HostKeyAction,
   HostKeyApproval,
   HostKeyInspection,
-  AuthenticationPromptPayload,
-  AgentIdentityInfo,
-  ConnectionProfile,
+  IdentityProfile,
+  SshAlgorithmPolicy,
+  TerminalEncoding,
 } from '../../domain/connection/types'
 import {
   ENVIRONMENT_TAG_META,
+  flattenGroupOptions,
   initialConnectionDraft,
-  toSaveConnectionRequest,
   toConnectionRequest,
+  toSaveConnectionRequest,
   validateConnectionDraft,
   type EnvironmentTag,
 } from '../../domain/connection/types'
@@ -42,6 +46,7 @@ interface ConnectionDialogProps {
   initialDraft?: ConnectionDraft
   groups?: ConnectionGroup[]
   connections?: ConnectionProfile[]
+  identities?: IdentityProfile[]
   reconnecting?: boolean
   keepalive: { enabled: boolean; seconds: number }
   onClose: () => void
@@ -68,6 +73,7 @@ export function ConnectionDialog({
   initialDraft: suppliedDraft,
   groups = [],
   connections = [],
+  identities = [],
   reconnecting = false,
   keepalive,
   onClose,
@@ -93,11 +99,17 @@ export function ConnectionDialog({
   const [promptAnswers, setPromptAnswers] = useState<Record<string, string>>({})
   const [agentIdentities, setAgentIdentities] = useState<AgentIdentityInfo[]>()
   const [agentError, setAgentError] = useState<string>()
+  const [tagsInput, setTagsInput] = useState('')
 
   const busy = Boolean(operationId)
   const locked = authFailures >= 3
   const hasStoredCredential = Boolean(suppliedDraft?.id && suppliedDraft.rememberCredential)
   const hasStoredProxyCredential = Boolean(suppliedDraft?.id && suppliedDraft.rememberProxyCredential)
+  const groupOptions = useMemo(() => flattenGroupOptions(groups), [groups])
+  const selectedIdentity = useMemo(
+    () => (draft.identityId ? identities.find((item) => item.id === draft.identityId) : undefined),
+    [draft.identityId, identities],
+  )
 
   useEffect(() => {
     let disposed = false
@@ -159,9 +171,14 @@ export function ConnectionDialog({
   }, [authenticationPrompt])
 
   useEffect(() => {
-    if (visible) setDraft(suppliedDraft ?? initialConnectionDraft)
+    if (visible) {
+      const next = suppliedDraft ?? initialConnectionDraft
+      setDraft(next)
+      setTagsInput(next.tags.join(', '))
+    }
     if (!visible) {
       setDraft(initialConnectionDraft)
+      setTagsInput('')
       setErrors({})
       setInspection(undefined)
       setIntent('connect')
@@ -319,7 +336,7 @@ export function ConnectionDialog({
 
   const save = async () => {
     const nextErrors = validateConnectionDraft(draft, true, hasStoredProxyCredential)
-    if ((draft.authType === 'password' || draft.authType === 'privateKey') && draft.rememberCredential && !hasStoredCredential && !currentSecret(draft)) {
+    if (!draft.identityId && (draft.authType === 'password' || draft.authType === 'privateKey') && draft.rememberCredential && !hasStoredCredential && !currentSecret(draft)) {
       if (draft.authType === 'password') nextErrors.password = '请输入需要保存的密码'
       else nextErrors.privateKeyPassphrase = '请输入私钥口令，或取消记住口令'
     }
@@ -364,10 +381,10 @@ export function ConnectionDialog({
             <input value={draft.name} onChange={(event) => update('name', event.target.value)} placeholder="默认使用主机名" maxLength={64} />
           </Field>
           <div className="form-grid">
-            {groups.length > 0 && (
+            {groupOptions.length > 0 && (
               <Field label="分组">
                 <select value={draft.groupId} onChange={(event) => update('groupId', event.target.value)}>
-                  {groups.map((group) => <option key={group.id} value={group.id}>{group.name}</option>)}
+                  {groupOptions.map((group) => <option key={group.id} value={group.id}>{group.label}</option>)}
                 </select>
               </Field>
             )}
@@ -383,6 +400,27 @@ export function ConnectionDialog({
               </select>
             </Field>
           </div>
+          {onSave && (
+            <div className="form-grid">
+              <Field label="标签（逗号分隔，最多 12 个）">
+                <input
+                  value={tagsInput}
+                  onChange={(event) => {
+                    const raw = event.target.value
+                    setTagsInput(raw)
+                    update('tags', raw.split(/[,，]/).map((tag) => tag.trim()).filter(Boolean))
+                  }}
+                  placeholder="例如：web, core, 华东"
+                />
+              </Field>
+              <div className="favorite-toggle-field">
+                <label className="remember-row">
+                  <input type="checkbox" checked={draft.favorite} onChange={(event) => update('favorite', event.target.checked)} />
+                  <span>收藏置顶</span>
+                </label>
+              </div>
+            </div>
+          )}
           <div className="form-grid host-grid">
             <Field label="主机地址" error={errors.host}>
               <input value={draft.host} onChange={(event) => update('host', event.target.value)} placeholder="example.com 或 192.168.1.10" autoFocus />
@@ -391,70 +429,113 @@ export function ConnectionDialog({
               <input type="number" min={1} max={65535} value={draft.port} onChange={(event) => update('port', Number(event.target.value))} />
             </Field>
           </div>
-          <div className="form-grid">
-            <Field label="用户名" error={errors.username}>
-              <input value={draft.username} onChange={(event) => update('username', event.target.value)} autoComplete="username" />
+          {onSave && identities.length > 0 && (
+            <Field label="共享凭据模板">
+              <select
+                value={draft.identityId ?? ''}
+                onChange={(event) => {
+                  const nextId = event.target.value || undefined
+                  const template = nextId ? identities.find((item) => item.id === nextId) : undefined
+                  setDraft((current) => ({
+                    ...current,
+                    identityId: nextId,
+                    username: template ? template.username : current.username,
+                    authType: template ? template.authType : current.authType,
+                  }))
+                  setErrors((current) => ({ ...current, username: undefined, password: undefined, privateKeyPath: undefined }))
+                }}
+              >
+                <option value="">独立配置本连接凭据</option>
+                {identities.map((identity) => (
+                  <option key={identity.id} value={identity.id}>
+                    {identity.name} ({identity.username} · {identity.authType})
+                  </option>
+                ))}
+              </select>
             </Field>
+          )}
+          {selectedIdentity ? (
+            <div className="identity-linked-card">
+              <Icon name="key" />
+              <div>
+                <strong>已绑定模板：{selectedIdentity.name}</strong>
+                <span>登录用户：{selectedIdentity.username} · 认证：{selectedIdentity.authType}{selectedIdentity.credentialRef ? '（Windows 凭据库）' : ''}</span>
+              </div>
+              <button type="button" className="secondary-button compact-btn" onClick={() => update('identityId', undefined)}>解绑</button>
+            </div>
+          ) : (
+            <>
+              <div className="form-grid">
+                <Field label="用户名" error={errors.username}>
+                  <input value={draft.username} onChange={(event) => update('username', event.target.value)} autoComplete="username" />
+                </Field>
+                <Field label="连接超时" error={errors.timeoutSeconds} suffix="秒">
+                  <input type="number" min={5} max={60} value={draft.timeoutSeconds} onChange={(event) => update('timeoutSeconds', Number(event.target.value))} />
+                </Field>
+              </div>
+
+              <fieldset className="auth-selector">
+                <legend>认证方式</legend>
+                <button className={draft.authType === 'password' ? 'active' : ''} type="button" onClick={() => update('authType', 'password')}>密码</button>
+                <button className={draft.authType === 'privateKey' ? 'active' : ''} type="button" onClick={() => update('authType', 'privateKey')}>私钥</button>
+                <button className={draft.authType === 'keyboardInteractive' ? 'active' : ''} type="button" onClick={() => update('authType', 'keyboardInteractive')}>交互验证</button>
+                <button className={draft.authType === 'agent' ? 'active' : ''} type="button" onClick={() => update('authType', 'agent')}>SSH Agent</button>
+              </fieldset>
+
+              {draft.authType === 'password' ? (
+                <Field label="密码" error={errors.password}>
+                  <div className="secret-input">
+                    <input type={showSecret ? 'text' : 'password'} value={draft.password} onChange={(event) => update('password', event.target.value)} autoComplete="current-password" />
+                    <button type="button" onClick={() => setShowSecret((value) => !value)}>{showSecret ? '隐藏' : '显示'}</button>
+                  </div>
+                </Field>
+              ) : draft.authType === 'privateKey' ? (
+                <>
+                  <Field label="私钥文件" error={errors.privateKeyPath}>
+                    <div className="path-input">
+                      <input value={draft.privateKeyPath} onChange={(event) => update('privateKeyPath', event.target.value)} placeholder="选择 OpenSSH 私钥文件" />
+                      <button type="button" onClick={() => void selectPrivateKey()}><Icon name="folder" />选择</button>
+                    </div>
+                  </Field>
+                  <Field label="私钥口令（可选）" error={errors.privateKeyPassphrase}>
+                    <div className="secret-input">
+                      <input type={showSecret ? 'text' : 'password'} value={draft.privateKeyPassphrase} onChange={(event) => update('privateKeyPassphrase', event.target.value)} />
+                      <button type="button" onClick={() => setShowSecret((value) => !value)}>{showSecret ? '隐藏' : '显示'}</button>
+                    </div>
+                  </Field>
+                </>
+              ) : draft.authType === 'keyboardInteractive' ? (
+                <div className="auth-method-note">
+                  <Icon name="shield" />
+                  <div><strong>由服务器动态询问</strong><span>适用于验证码、双因素认证和“每次询问”场景；回答只用于本次连接，不会保存。</span></div>
+                </div>
+              ) : (
+                <div className="agent-status" aria-live="polite">
+                  <Icon name="key" />
+                  <div>
+                    <strong>Windows OpenSSH Agent</strong>
+                    {agentError ? <span className="agent-error">{agentError}</span> : agentIdentities === undefined ? <span>正在检查 Agent…</span> : agentIdentities.length === 0 ? <span>Agent 已连接，但没有可用公钥。</span> : <span>已发现 {agentIdentities.length} 个可用公钥。</span>}
+                    {agentIdentities && agentIdentities.length > 0 && (
+                      <select value={draft.agentKeyFingerprint} onChange={(event) => update('agentKeyFingerprint', event.target.value)} aria-label="首选 SSH Agent 密钥">
+                        <option value="">自动尝试全部密钥</option>
+                        {agentIdentities.map((identity) => <option key={identity.fingerprintSha256} value={identity.fingerprintSha256}>{identity.algorithm} · {identity.comment || identity.fingerprintSha256}</option>)}
+                      </select>
+                    )}
+                  </div>
+                </div>
+              )}
+              {(draft.authType === 'password' || draft.authType === 'privateKey') && (
+                <label className="remember-row">
+                  <input type="checkbox" checked={draft.rememberCredential} onChange={(event) => update('rememberCredential', event.target.checked)} />
+                  <span>{draft.authType === 'password' ? '记住密码' : '记住私钥口令'}（使用 Windows 凭据库）</span>
+                </label>
+              )}
+            </>
+          )}
+          {selectedIdentity && (
             <Field label="连接超时" error={errors.timeoutSeconds} suffix="秒">
               <input type="number" min={5} max={60} value={draft.timeoutSeconds} onChange={(event) => update('timeoutSeconds', Number(event.target.value))} />
             </Field>
-          </div>
-
-          <fieldset className="auth-selector">
-            <legend>认证方式</legend>
-            <button className={draft.authType === 'password' ? 'active' : ''} type="button" onClick={() => update('authType', 'password')}>密码</button>
-            <button className={draft.authType === 'privateKey' ? 'active' : ''} type="button" onClick={() => update('authType', 'privateKey')}>私钥</button>
-            <button className={draft.authType === 'keyboardInteractive' ? 'active' : ''} type="button" onClick={() => update('authType', 'keyboardInteractive')}>交互验证</button>
-            <button className={draft.authType === 'agent' ? 'active' : ''} type="button" onClick={() => update('authType', 'agent')}>SSH Agent</button>
-          </fieldset>
-
-          {draft.authType === 'password' ? (
-            <Field label="密码" error={errors.password}>
-              <div className="secret-input">
-                <input type={showSecret ? 'text' : 'password'} value={draft.password} onChange={(event) => update('password', event.target.value)} autoComplete="current-password" />
-                <button type="button" onClick={() => setShowSecret((value) => !value)}>{showSecret ? '隐藏' : '显示'}</button>
-              </div>
-            </Field>
-          ) : draft.authType === 'privateKey' ? (
-            <>
-              <Field label="私钥文件" error={errors.privateKeyPath}>
-                <div className="path-input">
-                  <input value={draft.privateKeyPath} onChange={(event) => update('privateKeyPath', event.target.value)} placeholder="选择 OpenSSH 私钥文件" />
-                  <button type="button" onClick={() => void selectPrivateKey()}><Icon name="folder" />选择</button>
-                </div>
-              </Field>
-              <Field label="私钥口令（可选）" error={errors.privateKeyPassphrase}>
-                <div className="secret-input">
-                  <input type={showSecret ? 'text' : 'password'} value={draft.privateKeyPassphrase} onChange={(event) => update('privateKeyPassphrase', event.target.value)} />
-                  <button type="button" onClick={() => setShowSecret((value) => !value)}>{showSecret ? '隐藏' : '显示'}</button>
-                </div>
-              </Field>
-            </>
-          ) : draft.authType === 'keyboardInteractive' ? (
-            <div className="auth-method-note">
-              <Icon name="shield" />
-              <div><strong>由服务器动态询问</strong><span>适用于验证码、双因素认证和“每次询问”场景；回答只用于本次连接，不会保存。</span></div>
-            </div>
-          ) : (
-            <div className="agent-status" aria-live="polite">
-              <Icon name="key" />
-              <div>
-                <strong>Windows OpenSSH Agent</strong>
-                {agentError ? <span className="agent-error">{agentError}</span> : agentIdentities === undefined ? <span>正在检查 Agent…</span> : agentIdentities.length === 0 ? <span>Agent 已连接，但没有可用公钥。</span> : <span>已发现 {agentIdentities.length} 个可用公钥。</span>}
-                {agentIdentities && agentIdentities.length > 0 && (
-                  <select value={draft.agentKeyFingerprint} onChange={(event) => update('agentKeyFingerprint', event.target.value)} aria-label="首选 SSH Agent 密钥">
-                    <option value="">自动尝试全部密钥</option>
-                    {agentIdentities.map((identity) => <option key={identity.fingerprintSha256} value={identity.fingerprintSha256}>{identity.algorithm} · {identity.comment || identity.fingerprintSha256}</option>)}
-                  </select>
-                )}
-              </div>
-            </div>
-          )}
-          {(draft.authType === 'password' || draft.authType === 'privateKey') && (
-            <label className="remember-row">
-              <input type="checkbox" checked={draft.rememberCredential} onChange={(event) => update('rememberCredential', event.target.checked)} />
-              <span>{draft.authType === 'password' ? '记住密码' : '记住私钥口令'}（使用 Windows 凭据库）</span>
-            </label>
           )}
 
           <fieldset className="network-path-settings">
@@ -508,6 +589,93 @@ export function ConnectionDialog({
               </div>
             )}
           </fieldset>
+          <details className="advanced-ssh-details">
+            <summary>高级 SSH 选项（Agent 转发、启动命令、编码与算法）</summary>
+            <div className="advanced-ssh-body">
+              <label className="remember-row">
+                <input type="checkbox" checked={draft.forwardAgent} onChange={(event) => update('forwardAgent', event.target.checked)} />
+                <span>启用 SSH Agent 转发 (-A)</span>
+              </label>
+              {draft.forwardAgent && (
+                <div className="risk-banner" role="note">
+                  安全提示：启用 -A 后，远端主机上的进程可向本地 OpenSSH Agent 请求签名。请仅对完全受信任的服务器启用，会话断开即刻失效。
+                </div>
+              )}
+              <Field label="会话就绪后自动执行命令（可选）" error={errors.startupCommand}>
+                <textarea rows={2} value={draft.startupCommand} onChange={(event) => update('startupCommand', event.target.value)} placeholder="例如：cd /srv/app && tmux attach || tmux" maxLength={2048} />
+              </Field>
+              <div className="form-grid">
+                <Field label="终端类型 (TERM)" error={errors.termType}>
+                  <input value={draft.termType} onChange={(event) => update('termType', event.target.value)} placeholder="xterm-256color" maxLength={64} />
+                </Field>
+                <Field label="字符编码">
+                  <select value={draft.encoding} onChange={(event) => update('encoding', event.target.value as TerminalEncoding)}>
+                    <option value="utf-8">UTF-8（默认）</option>
+                    <option value="gbk">GBK</option>
+                    <option value="gb18030">GB18030</option>
+                  </select>
+                </Field>
+              </div>
+              <div className="send-env-editor">
+                <div className="send-env-head">
+                  <span>发送环境变量 (SendEnv)</span>
+                  <button
+                    type="button"
+                    className="secondary-button compact-btn"
+                    onClick={() => update('sendEnv', [...draft.sendEnv, { name: '', value: '' }])}
+                    disabled={draft.sendEnv.length >= 32}
+                  >
+                    + 添加变量
+                  </button>
+                </div>
+                {errors.sendEnv && <small className="field-error-text">{errors.sendEnv}</small>}
+                {draft.sendEnv.map((entry, index) => (
+                  <div key={index} className="send-env-row">
+                    <input
+                      aria-label={`环境变量名 ${index + 1}`}
+                      placeholder="NAME"
+                      value={entry.name}
+                      onChange={(event) => {
+                        const next = [...draft.sendEnv]
+                        next[index] = { ...entry, name: event.target.value }
+                        update('sendEnv', next)
+                      }}
+                    />
+                    <input
+                      aria-label={`环境变量值 ${index + 1}`}
+                      placeholder="value"
+                      value={entry.value}
+                      onChange={(event) => {
+                        const next = [...draft.sendEnv]
+                        next[index] = { ...entry, value: event.target.value }
+                        update('sendEnv', next)
+                      }}
+                    />
+                    <button type="button" onClick={() => update('sendEnv', draft.sendEnv.filter((_, i) => i !== index))}>×</button>
+                  </div>
+                ))}
+              </div>
+              <div className="form-grid">
+                <div className="favorite-toggle-field">
+                  <label className="remember-row">
+                    <input type="checkbox" checked={draft.compression} onChange={(event) => update('compression', event.target.checked)} />
+                    <span>启用 zlib 压缩传输</span>
+                  </label>
+                </div>
+                <Field label="密钥交换与加密算法策略">
+                  <select value={draft.algorithmPolicy} onChange={(event) => update('algorithmPolicy', event.target.value as SshAlgorithmPolicy)}>
+                    <option value="strict">安全强算法（推荐）</option>
+                    <option value="compatible">兼容旧服务器模式</option>
+                  </select>
+                </Field>
+              </div>
+              {draft.algorithmPolicy === 'compatible' && (
+                <div className="risk-banner" role="note">
+                  兼容模式会额外允许部分老旧 SSH 服务所需的 CBC / SHA1 协商算法；现代主机请保持“安全强算法”。
+                </div>
+              )}
+            </div>
+          </details>
           {onSave && (
             <Field label="备注" error={errors.note}>
               <textarea value={draft.note} onChange={(event) => update('note', event.target.value)} maxLength={500} rows={3} placeholder="用途、环境或维护信息" />

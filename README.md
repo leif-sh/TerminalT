@@ -2,7 +2,7 @@
 
 TerminalT 是一个本地优先的 Windows 桌面 SSH 客户端，基于 Tauri 2、React 19、TypeScript 和 Rust 开发。
 
-当前已完成阶段 0～14。应用支持安全 SSH 连接与本地 ConPTY 终端（PowerShell / CMD / Git Bash / WSL 探测、混排分屏与自定义配置）、多标签与分屏工作区、WebGL/Unicode11 终端、可配置快捷键与全局命令面板（`Ctrl+K`）、SFTP 文件传输与远程文本编辑、代理/多跳/SSH 隧道、快速命令与基础监控、密码/私钥/Keyboard-Interactive/Windows OpenSSH Agent 认证、统一设置、版本化导入导出、脱敏诊断日志及签名自动更新。
+当前已完成阶段 0～15。应用支持安全 SSH 连接与本地 ConPTY 终端（PowerShell / CMD / Git Bash / WSL 探测、混排分屏与自定义配置）、SSH 进阶协议扩展（Agent 转发、启动命令、`TERM` 与环境变量、GBK/GB18030 编码、密钥生成与 SFTP 公钥部署、算法与压缩策略）、Schema v4 连接资产升级（嵌套树形分组与拖拽移动、标签收藏与批量操作、共享凭据模板与 `~/.ssh/config` 显式导入）、多标签与分屏工作区、WebGL/Unicode11 终端、可配置快捷键与全局命令面板（`Ctrl+K`）、SFTP 文件传输与远程文本编辑、代理/多跳/SSH 隧道、快速命令与基础监控、密码/私钥/Keyboard-Interactive/Windows OpenSSH Agent 认证、统一设置、版本化导入导出、脱敏诊断日志及签名自动更新。
 
 ## 本地开发
 
@@ -55,3 +55,6 @@ npm run release:audit
 - [阶段 13 架构说明](./docs/architecture/STAGE_13_TERMINAL_EXPERIENCE_AND_SHORTCUTS.md)
 - [阶段 14 开发文档](./docs/development-stages/STAGE_14_LOCAL_TERMINAL_CONPTY.md)
 - [阶段 14 架构说明](./docs/architecture/STAGE_14_LOCAL_TERMINAL_CONPTY.md)
+- [阶段 15 开发文档](./docs/development-stages/STAGE_15_SSH_ADVANCED_AND_ASSETS.md)
+- [阶段 15 架构说明](./docs/architecture/STAGE_15_SSH_ADVANCED_AND_ASSETS.md)
+- [阶段 15 验收记录](./docs/testing/STAGE_15_ACCEPTANCE.md)

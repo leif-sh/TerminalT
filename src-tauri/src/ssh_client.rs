@@ -1,20 +1,26 @@
 use std::{
+    borrow::Cow,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
 use russh::{
+    cipher,
     client::{self, ChannelOpenHandle, KeyboardInteractiveAuthResponse},
+    compression, kex,
     keys::{agent::AgentIdentity, load_secret_key, ssh_key, PrivateKeyWithHashAlg},
-    ChannelMsg, ChannelOpenFailure, Disconnect,
+    mac, ChannelMsg, ChannelOpenFailure, Disconnect, Preferred,
 };
 use russh_sftp::{client::SftpSession, protocol::FileType};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::{mpsc, oneshot, Semaphore},
+    sync::{mpsc, oneshot, watch, Semaphore},
     task::JoinSet,
 };
 use zeroize::Zeroizing;
@@ -25,12 +31,12 @@ use crate::{
     known_hosts::{HostKeyIdentity, KnownHostsStore},
     models::{
         AgentIdentityInfo, AuthType, AuthenticationPromptField, AuthenticationPromptPayload,
-        ConnectionProgressPayload, ConnectionRequest, ConnectionTestResult, HostKeyApproval,
-        HostKeyInspection, JumpHostRequest, MetricMemory, RemoteDirectoryEntry,
+        ConnectionProgressPayload, ConnectionRequest, ConnectionTestResult, DeployPublicKeyResult,
+        HostKeyApproval, HostKeyInspection, JumpHostRequest, MetricMemory, RemoteDirectoryEntry,
         RemoteDirectoryListing, RemoteEntryKind, RemoteTextFile, ServerMetricsSnapshot,
         SessionOutputPayload, SessionState, SessionStatus, SessionStatusPayload,
-        TransferConflictPolicy, TransferDirection, TransferProgressPayload, TransferStatus,
-        TransferTask,
+        SshAlgorithmPolicy, TerminalEncoding, TransferConflictPolicy, TransferDirection,
+        TransferProgressPayload, TransferStatus, TransferTask,
     },
     network,
     session::{SessionCommand, SessionRegistry},
@@ -45,6 +51,229 @@ const CONNECTION_PROGRESS_EVENT: &str = "connection-progress";
 const INTERACTIVE_AUTH_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_INTERACTIVE_ROUNDS: usize = 16;
 const MAX_INTERACTIVE_PROMPTS: usize = 16;
+const MAX_AGENT_FORWARD_CHANNELS: usize = 16;
+const MAX_AUTHORIZED_KEYS_BYTES: u64 = 1024 * 1024;
+
+#[derive(Clone)]
+pub(crate) enum AgentForwardEndpoint {
+    System,
+    #[cfg(test)]
+    LoopbackTcp(std::net::SocketAddr),
+}
+
+pub(crate) struct AgentForwardState {
+    enabled: bool,
+    endpoint: AgentForwardEndpoint,
+    shutdown_tx: watch::Sender<bool>,
+    active_channels: Arc<AtomicUsize>,
+}
+
+impl AgentForwardState {
+    pub(crate) fn new(enabled: bool, endpoint: AgentForwardEndpoint) -> Arc<Self> {
+        let (shutdown_tx, _) = watch::channel(false);
+        Arc::new(Self {
+            enabled,
+            endpoint,
+            shutdown_tx,
+            active_channels: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    pub(crate) fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    fn is_accepting(&self) -> bool {
+        self.enabled && !*self.shutdown_tx.borrow()
+    }
+}
+
+struct AgentChannelSlotGuard {
+    active_channels: Arc<AtomicUsize>,
+}
+
+impl Drop for AgentChannelSlotGuard {
+    fn drop(&mut self) {
+        self.active_channels.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+enum AgentForwardStream {
+    #[cfg(windows)]
+    NamedPipe(tokio::net::windows::named_pipe::NamedPipeClient),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixStream),
+    #[cfg(test)]
+    Tcp(tokio::net::TcpStream),
+}
+
+async fn connect_agent_forward_stream(
+    endpoint: &AgentForwardEndpoint,
+) -> Result<AgentForwardStream, AppError> {
+    match endpoint {
+        AgentForwardEndpoint::System => connect_system_agent_raw_stream().await,
+        #[cfg(test)]
+        AgentForwardEndpoint::LoopbackTcp(address) => {
+            let stream = tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::net::TcpStream::connect(*address),
+            )
+            .await
+            .map_err(|_| {
+                AppError::agent_forward(
+                    "AGENT-FORWARD-UNAVAILABLE",
+                    "连接测试 Agent 超时",
+                    "loopback agent connection timed out",
+                    true,
+                )
+            })?
+            .map_err(|error| {
+                AppError::agent_forward(
+                    "AGENT-FORWARD-UNAVAILABLE",
+                    "无法连接测试 Agent",
+                    error.to_string(),
+                    true,
+                )
+            })?;
+            Ok(AgentForwardStream::Tcp(stream))
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn connect_system_agent_raw_stream() -> Result<AgentForwardStream, AppError> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    const PIPE_PATH: &str = r"\\.\pipe\openssh-ssh-agent";
+    const ERROR_PIPE_BUSY: i32 = 231;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match ClientOptions::new().open(PIPE_PATH) {
+            Ok(client) => return Ok(AgentForwardStream::NamedPipe(client)),
+            Err(error)
+                if error.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(error) => {
+                return Err(AppError::agent_forward(
+                    "AGENT-FORWARD-UNAVAILABLE",
+                    "无法连接系统 SSH Agent 管道",
+                    error.to_string(),
+                    true,
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn connect_system_agent_raw_stream() -> Result<AgentForwardStream, AppError> {
+    let socket = std::env::var("SSH_AUTH_SOCK").map_err(|_| {
+        AppError::agent_forward(
+            "AGENT-FORWARD-UNAVAILABLE",
+            "未配置 SSH_AUTH_SOCK 环境变量",
+            "SSH_AUTH_SOCK is unset",
+            false,
+        )
+    })?;
+    let stream = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::UnixStream::connect(socket),
+    )
+    .await
+    .map_err(|_| {
+        AppError::agent_forward(
+            "AGENT-FORWARD-UNAVAILABLE",
+            "连接系统 SSH Agent 超时",
+            "unix agent socket timed out",
+            true,
+        )
+    })?
+    .map_err(|error| {
+        AppError::agent_forward(
+            "AGENT-FORWARD-UNAVAILABLE",
+            "无法连接系统 SSH Agent",
+            error.to_string(),
+            true,
+        )
+    })?;
+    Ok(AgentForwardStream::Unix(stream))
+}
+
+async fn bridge_agent_forward_channel(
+    channel: russh::Channel<client::Msg>,
+    mut stream: AgentForwardStream,
+    mut shutdown_rx: watch::Receiver<bool>,
+    _slot_guard: AgentChannelSlotGuard,
+) {
+    let mut channel_stream = channel.into_stream();
+    let copy_future = async {
+        match &mut stream {
+            #[cfg(windows)]
+            AgentForwardStream::NamedPipe(pipe) => {
+                let _ = tokio::io::copy_bidirectional(&mut channel_stream, pipe).await;
+            }
+            #[cfg(unix)]
+            AgentForwardStream::Unix(unix) => {
+                let _ = tokio::io::copy_bidirectional(&mut channel_stream, unix).await;
+            }
+            #[cfg(test)]
+            AgentForwardStream::Tcp(tcp) => {
+                let _ = tokio::io::copy_bidirectional(&mut channel_stream, tcp).await;
+            }
+        }
+    };
+    tokio::select! {
+        _ = copy_future => {}
+        _ = shutdown_rx.changed() => {}
+    }
+}
+
+pub(crate) struct TerminalCodec {
+    encoding: TerminalEncoding,
+    decoder: Option<encoding_rs::Decoder>,
+}
+
+impl TerminalCodec {
+    pub(crate) fn new(encoding: TerminalEncoding) -> Self {
+        let decoder = match encoding {
+            TerminalEncoding::Utf8 => None,
+            TerminalEncoding::Gbk => Some(encoding_rs::GBK.new_decoder()),
+            TerminalEncoding::Gb18030 => Some(encoding_rs::GB18030.new_decoder()),
+        };
+        Self { encoding, decoder }
+    }
+
+    pub(crate) fn decode_output(&mut self, bytes: &[u8], last: bool) -> Vec<u8> {
+        let Some(decoder) = self.decoder.as_mut() else {
+            return bytes.to_vec();
+        };
+        if bytes.is_empty() && !last {
+            return Vec::new();
+        }
+        let max_len = decoder
+            .max_utf8_buffer_length(bytes.len())
+            .unwrap_or(bytes.len().saturating_mul(4).saturating_add(16));
+        let mut decoded = String::with_capacity(max_len);
+        let (_, _, _) = decoder.decode_to_string(bytes, &mut decoded, last);
+        decoded.into_bytes()
+    }
+
+    pub(crate) fn encode_input(&self, bytes: &[u8]) -> Vec<u8> {
+        let target = match self.encoding {
+            TerminalEncoding::Utf8 => return bytes.to_vec(),
+            TerminalEncoding::Gbk => encoding_rs::GBK,
+            TerminalEncoding::Gb18030 => encoding_rs::GB18030,
+        };
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return bytes.to_vec();
+        };
+        let (encoded, _, _) = target.encode(text);
+        encoded.into_owned()
+    }
+}
 
 #[derive(Clone, Copy)]
 struct AuthenticationContext<'a> {
@@ -69,6 +298,18 @@ impl client::Handler for ProbeHandler {
         }
         Ok(true)
     }
+
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        _channel: russh::Channel<client::Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        reply
+            .reject(ChannelOpenFailure::AdministrativelyProhibited)
+            .await;
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -76,6 +317,7 @@ pub(crate) struct VerifiedHandler {
     expected_fingerprint: String,
     captured_key: Arc<Mutex<Option<ssh_key::PublicKey>>>,
     remote_forwards: RemoteForwardTable,
+    agent_forward: Arc<AgentForwardState>,
 }
 
 impl client::Handler for VerifiedHandler {
@@ -125,6 +367,51 @@ impl client::Handler for VerifiedHandler {
         }
         Ok(())
     }
+
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        if !self.agent_forward.is_accepting() {
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
+        let current = self
+            .agent_forward
+            .active_channels
+            .fetch_add(1, Ordering::AcqRel);
+        if current >= MAX_AGENT_FORWARD_CHANNELS {
+            self.agent_forward
+                .active_channels
+                .fetch_sub(1, Ordering::AcqRel);
+            reply.reject(ChannelOpenFailure::ResourceShortage).await;
+            return Ok(());
+        }
+        let slot_guard = AgentChannelSlotGuard {
+            active_channels: Arc::clone(&self.agent_forward.active_channels),
+        };
+        let stream = match connect_agent_forward_stream(&self.agent_forward.endpoint).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                log::warn!("agent forward channel open failed: {}", error.code);
+                reply.reject(ChannelOpenFailure::ConnectFailed).await;
+                return Ok(());
+            }
+        };
+        reply.accept().await;
+        let shutdown_rx = self.agent_forward.shutdown_tx.subscribe();
+        tokio::spawn(bridge_agent_forward_channel(
+            channel,
+            stream,
+            shutdown_rx,
+            slot_guard,
+        ));
+        Ok(())
+    }
 }
 
 pub async fn inspect_host_key(
@@ -133,12 +420,14 @@ pub async fn inspect_host_key(
     timeout: Duration,
     known_hosts_path: PathBuf,
     proxy: Option<&crate::models::ProxyRequest>,
+    compression: bool,
+    algorithm_policy: SshAlgorithmPolicy,
 ) -> Result<HostKeyInspection, AppError> {
     let captured_key = Arc::new(Mutex::new(None));
     let handler = ProbeHandler {
         captured_key: Arc::clone(&captured_key),
     };
-    let config = Arc::new(client_config(None));
+    let config = Arc::new(client_config(None, compression, algorithm_policy));
     let connection = if let Some(proxy) = proxy {
         let stream = network::connect_target(host, port, Some(proxy), timeout).await?;
         tokio::time::timeout(timeout, client::connect_stream(config, stream, handler))
@@ -217,7 +506,7 @@ pub async fn test_connection(
     let host = request.host.clone();
     let port = request.port;
     let timeout = authentication_timeout(&request);
-    let (handle, identity, _, mut upstream) = tokio::time::timeout(
+    let (handle, identity, _, _, mut upstream) = tokio::time::timeout(
         timeout,
         connect_route_authenticated(
             &mut request,
@@ -365,7 +654,7 @@ async fn start_session_with_id(
         None => None,
     };
     if lease.is_none() {
-        let (handle, identity, remote_forwards, upstream) = tokio::time::timeout(
+        let (handle, identity, remote_forwards, agent_forward, upstream) = tokio::time::timeout(
             timeout,
             connect_route_authenticated(
                 &mut request,
@@ -379,7 +668,7 @@ async fn start_session_with_id(
         .await
         .map_err(|_| connection_timeout())??;
         KnownHostsStore::new(known_hosts_path).approve(&host, port, &identity, approval.action)?;
-        let connection = PooledConnection::new(handle, remote_forwards, upstream);
+        let connection = PooledConnection::new(handle, remote_forwards, agent_forward, upstream);
         let acquired = if let Some(key) = pool_key {
             pool.adopt(key, connection)?
         } else {
@@ -413,7 +702,7 @@ async fn start_session_with_id(
     channel
         .request_pty(
             true,
-            "xterm-256color",
+            &request.term_type,
             u32::from(columns),
             u32::from(rows),
             0,
@@ -422,7 +711,30 @@ async fn start_session_with_id(
         )
         .await
         .map_err(map_russh_error)?;
+    for entry in &request.send_env {
+        if let Err(error) = channel.set_env(false, &entry.name, &entry.value).await {
+            log::warn!(
+                "SSH set_env ignored for variable {} on {}:{}: {error}",
+                entry.name,
+                request.host,
+                request.port
+            );
+        }
+    }
+    if request.forward_agent {
+        channel.agent_forward(true).await.map_err(|error| {
+            AppError::agent_forward(
+                "AGENT-FORWARD-REQUEST-FAILED",
+                "服务器拒绝或未能启用 SSH Agent 转发",
+                error.to_string(),
+                true,
+            )
+        })?;
+    }
     channel.request_shell(true).await.map_err(map_russh_error)?;
+
+    let codec = TerminalCodec::new(request.encoding);
+    let startup_command = request.startup_command.take();
 
     let session_id = session_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let (commands_tx, commands_rx) = mpsc::channel(128);
@@ -433,7 +745,16 @@ async fn start_session_with_id(
     let task_app = app.clone();
     let task_session_id = session_id.clone();
     tauri::async_runtime::spawn(async move {
-        run_session(task_app, task_session_id, channel, commands_rx, lease).await;
+        run_session(
+            task_app,
+            task_session_id,
+            channel,
+            commands_rx,
+            lease,
+            codec,
+            startup_command,
+        )
+        .await;
         let _ = completion_tx.send(());
     });
 
@@ -456,11 +777,19 @@ async fn connect_authenticated(
         client::Handle<VerifiedHandler>,
         HostKeyIdentity,
         RemoteForwardTable,
+        Arc<AgentForwardState>,
     ),
     AppError,
 > {
-    connect_authenticated_over_stream(request, expected_fingerprint, authentication_context, None)
-        .await
+    connect_authenticated_over_stream(
+        request,
+        expected_fingerprint,
+        authentication_context,
+        None,
+        AgentForwardEndpoint::System,
+        true,
+    )
+    .await
 }
 
 async fn connect_route_authenticated(
@@ -472,6 +801,7 @@ async fn connect_route_authenticated(
         client::Handle<VerifiedHandler>,
         HostKeyIdentity,
         RemoteForwardTable,
+        Arc<AgentForwardState>,
         Vec<client::Handle<VerifiedHandler>>,
     ),
     AppError,
@@ -493,10 +823,14 @@ async fn connect_route_authenticated(
         expected_fingerprint,
         authentication_context,
         stream,
+        AgentForwardEndpoint::System,
+        true,
     )
     .await
     {
-        Ok((handle, identity, forwards)) => Ok((handle, identity, forwards, upstream)),
+        Ok((handle, identity, forwards, agent_forward)) => {
+            Ok((handle, identity, forwards, agent_forward, upstream))
+        }
         Err(error) => {
             disconnect_upstream(&mut upstream, "target connection failed").await;
             Err(error)
@@ -509,25 +843,35 @@ async fn connect_authenticated_over_stream(
     expected_fingerprint: &str,
     authentication_context: Option<AuthenticationContext<'_>>,
     stream: Option<network::BoxedNetworkStream>,
+    agent_endpoint: AgentForwardEndpoint,
+    allow_agent_forward: bool,
 ) -> Result<
     (
         client::Handle<VerifiedHandler>,
         HostKeyIdentity,
         RemoteForwardTable,
+        Arc<AgentForwardState>,
     ),
     AppError,
 > {
     let captured_key = Arc::new(Mutex::new(None));
     let remote_forwards = RemoteForwardTable::default();
+    let agent_forward =
+        AgentForwardState::new(allow_agent_forward && request.forward_agent, agent_endpoint);
     let handler = VerifiedHandler {
         expected_fingerprint: expected_fingerprint.to_owned(),
         captured_key: Arc::clone(&captured_key),
         remote_forwards: Arc::clone(&remote_forwards),
+        agent_forward: Arc::clone(&agent_forward),
     };
     let keepalive = request
         .keepalive_enabled
         .then(|| Duration::from_secs(request.keepalive_seconds));
-    let config = Arc::new(client_config(keepalive));
+    let config = Arc::new(client_config(
+        keepalive,
+        request.compression,
+        request.algorithm_policy,
+    ));
     let connection = async {
         if let Some(stream) = stream {
             client::connect_stream(config, stream, handler)
@@ -652,7 +996,7 @@ async fn connect_authenticated_over_stream(
         ));
     }
 
-    Ok((handle, identity, remote_forwards))
+    Ok((handle, identity, remote_forwards, agent_forward))
 }
 
 async fn connect_jump_chain(
@@ -690,10 +1034,12 @@ async fn connect_jump_chain(
             &jump.expected_fingerprint,
             authentication_context,
             stream,
+            AgentForwardEndpoint::System,
+            false,
         )
         .await
         {
-            Ok((handle, _, _)) => upstream.push(handle),
+            Ok((handle, _, _, _)) => upstream.push(handle),
             Err(error) => {
                 disconnect_upstream(&mut upstream, "jump authentication failed").await;
                 return Err(map_jump_error(index, total, &jump.connection, error));
@@ -747,6 +1093,8 @@ async fn inspect_host_key_over_route(
                 Duration::from_secs(request.timeout_seconds),
                 known_hosts_path.to_path_buf(),
                 request.proxy.as_ref(),
+                request.compression,
+                request.algorithm_policy,
             )
             .await
         }
@@ -756,7 +1104,11 @@ async fn inspect_host_key_over_route(
     let handle = tokio::time::timeout(
         Duration::from_secs(request.timeout_seconds),
         client::connect_stream(
-            Arc::new(client_config(None)),
+            Arc::new(client_config(
+                None,
+                request.compression,
+                request.algorithm_policy,
+            )),
             stream,
             ProbeHandler {
                 captured_key: Arc::clone(&captured_key),
@@ -1069,6 +1421,8 @@ async fn run_session(
     channel: russh::Channel<client::Msg>,
     mut commands: mpsc::Receiver<SessionCommand>,
     lease: ConnectionLease,
+    mut codec: TerminalCodec,
+    startup_command: Option<String>,
 ) {
     app.state::<crate::diagnostics::DiagnosticLog>().record(
         "ssh-session-start",
@@ -1084,6 +1438,16 @@ async fn run_session(
         std::collections::HashMap::<String, oneshot::Sender<()>>::new();
     let mut transfer_handles = JoinSet::new();
     let (mut reader, writer) = channel.split();
+    if let Some(command) = startup_command {
+        let mut normalized = command.replace("\r\n", "\n");
+        if !normalized.ends_with('\n') {
+            normalized.push('\n');
+        }
+        let encoded = codec.encode_input(normalized.as_bytes());
+        if let Err(error) = writer.data_bytes(encoded).await {
+            log::warn!("failed to send startup command for session {session_id}: {error}");
+        }
+    }
     let mut output_buffer = Vec::with_capacity(64 * 1024);
     let mut output_flush = tokio::time::interval(Duration::from_millis(16));
     output_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1097,7 +1461,8 @@ async fn run_session(
             }
             command = commands.recv() => match command {
                 Some(SessionCommand::Data(data)) => {
-                    if let Err(error) = writer.data_bytes(data).await {
+                    let encoded = codec.encode_input(&data);
+                    if let Err(error) = writer.data_bytes(encoded).await {
                         break (format!("网络写入失败：{error}"), "NETWORK-WRITE-FAILED", true, false);
                     }
                 }
@@ -1156,6 +1521,9 @@ async fn run_session(
                         .await;
                     let _ = response.send(result);
                 }
+                Some(SessionCommand::DeployPublicKey { public_key_line, fingerprint_sha256, response }) => {
+                    enqueue_sftp_request(&sftp_commands, SftpRequest::DeployPublicKey { public_key_line, fingerprint_sha256, response });
+                }
                 Some(SessionCommand::Close) | None => {
                     let _ = writer.close().await;
                     break ("会话已关闭".to_owned(), "USER-CLOSED", false, true);
@@ -1168,7 +1536,8 @@ async fn run_session(
             }
             message = reader.wait() => match message {
                 Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
-                    output_buffer.extend_from_slice(&data);
+                    let decoded = codec.decode_output(&data, false);
+                    output_buffer.extend_from_slice(&decoded);
                     if output_buffer.len() >= 64 * 1024 {
                         if let Err(error) = emit_terminal_output(&app, &session_id, std::mem::take(&mut output_buffer)) {
                             break (format!("终端数据发送失败：{}", error.message), "TERMINAL-OUTPUT-FAILED", false, false);
@@ -1192,6 +1561,10 @@ async fn run_session(
         }
     };
 
+    let trailing = codec.decode_output(&[], true);
+    if !trailing.is_empty() {
+        output_buffer.extend_from_slice(&trailing);
+    }
     if !output_buffer.is_empty() {
         let _ = emit_terminal_output(&app, &session_id, output_buffer);
     }
@@ -1268,6 +1641,11 @@ enum SftpRequest {
         session_id: String,
         response: oneshot::Sender<Result<ServerMetricsSnapshot, AppError>>,
     },
+    DeployPublicKey {
+        public_key_line: String,
+        fingerprint_sha256: String,
+        response: oneshot::Sender<Result<DeployPublicKeyResult, AppError>>,
+    },
 }
 
 fn enqueue_sftp_request(sender: &mpsc::Sender<SftpRequest>, request: SftpRequest) {
@@ -1293,6 +1671,9 @@ fn enqueue_sftp_request(sender: &mpsc::Sender<SftpRequest>, request: SftpRequest
                 let _ = response.send(Err(failure()));
             }
             SftpRequest::CollectMetrics { response, .. } => {
+                let _ = response.send(Err(failure()));
+            }
+            SftpRequest::DeployPublicKey { response, .. } => {
                 let _ = response.send(Err(failure()));
             }
         }
@@ -1376,11 +1757,243 @@ async fn run_sftp_worker(
             } => {
                 let _ = response.send(collect_server_metrics(&handle, session_id).await);
             }
+            SftpRequest::DeployPublicKey {
+                public_key_line,
+                fingerprint_sha256,
+                response,
+            } => {
+                let _ = response.send(
+                    deploy_public_key_sftp(
+                        &handle,
+                        &mut sftp,
+                        &public_key_line,
+                        &fingerprint_sha256,
+                    )
+                    .await,
+                );
+            }
         }
     }
     if let Some(session) = sftp {
         let _ = session.close().await;
     }
+}
+
+async fn deploy_public_key_sftp(
+    handle: &client::Handle<VerifiedHandler>,
+    sftp: &mut Option<SftpSession>,
+    public_key_line: &str,
+    fingerprint_sha256: &str,
+) -> Result<DeployPublicKeyResult, AppError> {
+    let trimmed_key = public_key_line.trim();
+    if trimmed_key.is_empty() || trimmed_key.contains(['\r', '\n', '\0']) {
+        return Err(AppError::ssh_key(
+            "SSH-KEY-INVALID",
+            "待部署的公钥格式无效",
+            "public key line must be a single non-empty line",
+            false,
+        ));
+    }
+
+    let session = ensure_sftp_session(handle, sftp).await?;
+    let home = session
+        .canonicalize(".")
+        .await
+        .map_err(|error| map_deploy_sftp_error("无法定位远端主目录", error))?;
+    let ssh_dir = if home == "/" {
+        "/.ssh".to_owned()
+    } else {
+        format!("{}/.ssh", home.trim_end_matches('/'))
+    };
+    let auth_keys_path = format!("{ssh_dir}/authorized_keys");
+
+    match session.metadata(ssh_dir.clone()).await {
+        Ok(metadata) => {
+            if metadata.file_type() != FileType::Dir {
+                return Err(AppError::ssh_key(
+                    "SSH-KEY-DEPLOY-FAILED",
+                    "远端 ~/.ssh 不是目录",
+                    format!("{ssh_dir} exists and is not a directory"),
+                    false,
+                ));
+            }
+        }
+        Err(_) => {
+            session
+                .create_dir(ssh_dir.clone())
+                .await
+                .map_err(|error| map_deploy_sftp_error("无法创建远端 ~/.ssh 目录", error))?;
+        }
+    }
+    session
+        .set_metadata(
+            ssh_dir.clone(),
+            russh_sftp::protocol::FileAttributes {
+                permissions: Some(0o700),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|error| map_deploy_sftp_error("无法设置 ~/.ssh 目录权限", error))?;
+
+    let target_identity = key_material_identity(trimmed_key);
+    let existing_content = if session
+        .try_exists(auth_keys_path.clone())
+        .await
+        .map_err(|error| map_deploy_sftp_error("无法检查远端 authorized_keys", error))?
+    {
+        let metadata = session
+            .metadata(auth_keys_path.clone())
+            .await
+            .map_err(|error| map_deploy_sftp_error("无法读取 authorized_keys 元数据", error))?;
+        if metadata.size.unwrap_or(0) > MAX_AUTHORIZED_KEYS_BYTES {
+            return Err(AppError::ssh_key(
+                "SSH-KEY-DEPLOY-FAILED",
+                "远端 authorized_keys 超过 1 MiB 安全上限",
+                format!("size={}", metadata.size.unwrap_or(0)),
+                false,
+            ));
+        }
+        let mut file = session
+            .open(auth_keys_path.clone())
+            .await
+            .map_err(|error| map_deploy_sftp_error("无法打开远端 authorized_keys", error))?;
+        let mut bytes = Vec::with_capacity(metadata.size.unwrap_or(0) as usize);
+        file.read_to_end(&mut bytes).await.map_err(|error| {
+            AppError::ssh_key(
+                "SSH-KEY-DEPLOY-FAILED",
+                "无法读取远端 authorized_keys",
+                error.to_string(),
+                true,
+            )
+        })?;
+        String::from_utf8(bytes).map_err(|_| {
+            AppError::ssh_key(
+                "SSH-KEY-DEPLOY-FAILED",
+                "远端 authorized_keys 不是有效 UTF-8 文本",
+                "authorized_keys contains non-UTF-8 bytes",
+                false,
+            )
+        })?
+    } else {
+        String::new()
+    };
+
+    let already_present = existing_content.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && key_material_identity(trimmed) == target_identity
+    });
+
+    if already_present {
+        session
+            .set_metadata(
+                auth_keys_path.clone(),
+                russh_sftp::protocol::FileAttributes {
+                    permissions: Some(0o600),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|error| map_deploy_sftp_error("无法确保 authorized_keys 权限", error))?;
+        return Ok(DeployPublicKeyResult {
+            remote_path: auth_keys_path,
+            fingerprint_sha256: fingerprint_sha256.to_owned(),
+            already_present: true,
+        });
+    }
+
+    let mut next_content = existing_content;
+    if !next_content.is_empty() && !next_content.ends_with('\n') {
+        next_content.push('\n');
+    }
+    next_content.push_str(trimmed_key);
+    next_content.push('\n');
+
+    let temporary = format!("{auth_keys_path}.terminalt-key-{}", uuid::Uuid::new_v4());
+    let mut temp_file = session
+        .create(temporary.clone())
+        .await
+        .map_err(|error| map_deploy_sftp_error("无法创建远端临时公钥文件", error))?;
+    if let Err(error) = temp_file.write_all(next_content.as_bytes()).await {
+        let _ = session.remove_file(temporary).await;
+        return Err(AppError::ssh_key(
+            "SSH-KEY-DEPLOY-FAILED",
+            "无法写入远端 authorized_keys 临时文件",
+            error.to_string(),
+            true,
+        ));
+    }
+    let _ = temp_file.shutdown().await;
+    if let Err(error) = session
+        .set_metadata(
+            temporary.clone(),
+            russh_sftp::protocol::FileAttributes {
+                permissions: Some(0o600),
+                ..Default::default()
+            },
+        )
+        .await
+    {
+        let _ = session.remove_file(temporary).await;
+        return Err(map_deploy_sftp_error("无法设置临时公钥文件权限", error));
+    }
+    if let Err(error) = replace_remote_file(
+        session,
+        &temporary,
+        &auth_keys_path,
+        &uuid::Uuid::new_v4().to_string(),
+        true,
+    )
+    .await
+    {
+        let _ = session.remove_file(temporary).await;
+        return Err(AppError::ssh_key(
+            "SSH-KEY-DEPLOY-FAILED",
+            "远端 authorized_keys 原子替换失败",
+            error.technical_details.unwrap_or(error.message),
+            true,
+        ));
+    }
+    session
+        .set_metadata(
+            auth_keys_path.clone(),
+            russh_sftp::protocol::FileAttributes {
+                permissions: Some(0o600),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|error| map_deploy_sftp_error("无法确保 authorized_keys 权限", error))?;
+
+    Ok(DeployPublicKeyResult {
+        remote_path: auth_keys_path,
+        fingerprint_sha256: fingerprint_sha256.to_owned(),
+        already_present: false,
+    })
+}
+
+fn key_material_identity(openssh_line: &str) -> (String, String) {
+    if let Ok(parsed) = ssh_key::PublicKey::from_openssh(openssh_line) {
+        if let Ok(canonical) = parsed.to_openssh() {
+            let mut parts = canonical.split_whitespace();
+            let algo = parts.next().unwrap_or_default().to_owned();
+            let blob = parts.next().unwrap_or_default().to_owned();
+            return (algo, blob);
+        }
+    }
+    let mut parts = openssh_line.split_whitespace();
+    let algo = parts.next().unwrap_or_default().to_owned();
+    let blob = parts.next().unwrap_or_default().to_owned();
+    (algo, blob)
+}
+
+fn map_deploy_sftp_error(
+    message: &'static str,
+    error: russh_sftp::client::error::Error,
+) -> AppError {
+    AppError::ssh_key("SSH-KEY-DEPLOY-FAILED", message, error.to_string(), true)
 }
 
 async fn ensure_sftp_session<'a>(
@@ -3107,11 +3720,76 @@ fn emit_terminal_output(app: &AppHandle, session_id: &str, data: Vec<u8>) -> Res
     .map_err(|error| AppError::event_delivery_failed(SESSION_OUTPUT_EVENT, error))
 }
 
-fn client_config(keepalive_interval: Option<Duration>) -> client::Config {
+fn client_config(
+    keepalive_interval: Option<Duration>,
+    compression_enabled: bool,
+    algorithm_policy: SshAlgorithmPolicy,
+) -> client::Config {
+    let compression = if compression_enabled {
+        Cow::Borrowed(
+            &[
+                compression::ZLIB_LEGACY,
+                compression::ZLIB,
+                compression::NONE,
+            ][..],
+        )
+    } else {
+        Cow::Borrowed(&[compression::NONE][..])
+    };
+
+    let preferred = match algorithm_policy {
+        SshAlgorithmPolicy::Strict => Preferred {
+            compression,
+            ..Preferred::DEFAULT
+        },
+        SshAlgorithmPolicy::Compatible => {
+            let mut kex_list = Preferred::DEFAULT.kex.to_vec();
+            for extra in [
+                kex::ECDH_SHA2_NISTP256,
+                kex::ECDH_SHA2_NISTP384,
+                kex::ECDH_SHA2_NISTP521,
+                kex::DH_G14_SHA1,
+                kex::DH_GEX_SHA1,
+            ] {
+                if !kex_list.contains(&extra) {
+                    kex_list.push(extra);
+                }
+            }
+
+            let mut cipher_list = Preferred::DEFAULT.cipher.to_vec();
+            for extra in [
+                cipher::AES_128_GCM,
+                cipher::AES_256_CBC,
+                cipher::AES_192_CBC,
+                cipher::AES_128_CBC,
+            ] {
+                if !cipher_list.contains(&extra) {
+                    cipher_list.push(extra);
+                }
+            }
+
+            let mut mac_list = Preferred::DEFAULT.mac.to_vec();
+            for extra in [mac::HMAC_SHA1_ETM, mac::HMAC_SHA1] {
+                if !mac_list.contains(&extra) {
+                    mac_list.push(extra);
+                }
+            }
+
+            Preferred {
+                kex: Cow::Owned(kex_list),
+                key: Preferred::DEFAULT.key,
+                cipher: Cow::Owned(cipher_list),
+                mac: Cow::Owned(mac_list),
+                compression,
+            }
+        }
+    };
+
     client::Config {
         nodelay: true,
         keepalive_interval,
         keepalive_max: 3,
+        preferred,
         ..Default::default()
     }
 }
@@ -3244,13 +3922,17 @@ mod tests {
     };
 
     use super::{
-        client_config, connect_authenticated, connect_route_authenticated, inspect_host_key,
-        ProbeHandler,
+        client_config, connect_authenticated, connect_authenticated_over_stream,
+        connect_route_authenticated, deploy_public_key_sftp, inspect_host_key,
+        AgentForwardEndpoint, ProbeHandler, TerminalCodec,
     };
     use crate::{
         connection_pool::{ConnectionPool, PooledConnection},
         known_hosts::KnownHostsStore,
-        models::{AuthType, ConnectionRequest, HostKeyStatus, JumpHostRequest},
+        models::{
+            default_term_type, AuthType, ConnectionRequest, HostKeyStatus, JumpHostRequest,
+            SshAlgorithmPolicy, TerminalEncoding,
+        },
     };
 
     type RemoteForwardCancellations = Arc<Mutex<HashMap<(String, u32), oneshot::Sender<()>>>>;
@@ -3260,6 +3942,10 @@ mod tests {
         channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
         startup_output: Arc<Vec<u8>>,
         remote_forwards: RemoteForwardCancellations,
+        pty_terms: Arc<Mutex<Vec<String>>>,
+        env_vars: Arc<Mutex<Vec<(String, String)>>>,
+        agent_forward_requests: Arc<Mutex<usize>>,
+        sftp_state: Option<Arc<Mutex<InMemorySftpState>>>,
     }
 
     impl Default for TestServer {
@@ -3268,7 +3954,265 @@ mod tests {
                 channels: Arc::default(),
                 startup_output: Arc::new(b"terminal-ready\r\n".to_vec()),
                 remote_forwards: Arc::default(),
+                pty_terms: Arc::default(),
+                env_vars: Arc::default(),
+                agent_forward_requests: Arc::default(),
+                sftp_state: None,
             }
+        }
+    }
+
+    #[derive(Default)]
+    struct InMemorySftpState {
+        dirs: HashMap<String, u32>,
+        files: HashMap<String, (Vec<u8>, u32)>,
+        handles: HashMap<String, (String, bool, Vec<u8>)>,
+        next_handle: u64,
+    }
+
+    #[derive(Clone)]
+    struct InMemorySftpHandler {
+        state: Arc<Mutex<InMemorySftpState>>,
+    }
+
+    impl russh_sftp::server::Handler for InMemorySftpHandler {
+        type Error = russh_sftp::protocol::StatusCode;
+
+        fn unimplemented(&self) -> Self::Error {
+            russh_sftp::protocol::StatusCode::OpUnsupported
+        }
+
+        async fn realpath(
+            &mut self,
+            id: u32,
+            path: String,
+        ) -> Result<russh_sftp::protocol::Name, Self::Error> {
+            let resolved = if path == "." {
+                "/home/terminalt".to_owned()
+            } else {
+                path
+            };
+            Ok(russh_sftp::protocol::Name {
+                id,
+                files: vec![russh_sftp::protocol::File::new(
+                    resolved,
+                    russh_sftp::protocol::FileAttributes::default(),
+                )],
+            })
+        }
+
+        async fn stat(
+            &mut self,
+            id: u32,
+            path: String,
+        ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
+            let state = self.state.lock().await;
+            if let Some(perms) = state.dirs.get(&path) {
+                return Ok(russh_sftp::protocol::Attrs {
+                    id,
+                    attrs: russh_sftp::protocol::FileAttributes {
+                        permissions: Some(*perms | 0o040000),
+                        ..Default::default()
+                    },
+                });
+            }
+            if let Some((data, perms)) = state.files.get(&path) {
+                return Ok(russh_sftp::protocol::Attrs {
+                    id,
+                    attrs: russh_sftp::protocol::FileAttributes {
+                        size: Some(data.len() as u64),
+                        permissions: Some(*perms | 0o100000),
+                        ..Default::default()
+                    },
+                });
+            }
+            Err(russh_sftp::protocol::StatusCode::NoSuchFile)
+        }
+
+        async fn lstat(
+            &mut self,
+            id: u32,
+            path: String,
+        ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
+            self.stat(id, path).await
+        }
+
+        async fn mkdir(
+            &mut self,
+            id: u32,
+            path: String,
+            attrs: russh_sftp::protocol::FileAttributes,
+        ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            let mut state = self.state.lock().await;
+            state
+                .dirs
+                .insert(path, attrs.permissions.unwrap_or(0o755) & 0o7777);
+            Ok(russh_sftp::protocol::Status {
+                id,
+                status_code: russh_sftp::protocol::StatusCode::Ok,
+                error_message: "ok".to_owned(),
+                language_tag: "en".to_owned(),
+            })
+        }
+
+        async fn setstat(
+            &mut self,
+            id: u32,
+            path: String,
+            attrs: russh_sftp::protocol::FileAttributes,
+        ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            let mut state = self.state.lock().await;
+            if let Some(perms) = attrs.permissions {
+                if let Some(dir_perms) = state.dirs.get_mut(&path) {
+                    *dir_perms = perms & 0o7777;
+                } else if let Some((_, file_perms)) = state.files.get_mut(&path) {
+                    *file_perms = perms & 0o7777;
+                } else {
+                    return Err(russh_sftp::protocol::StatusCode::NoSuchFile);
+                }
+            }
+            Ok(russh_sftp::protocol::Status {
+                id,
+                status_code: russh_sftp::protocol::StatusCode::Ok,
+                error_message: "ok".to_owned(),
+                language_tag: "en".to_owned(),
+            })
+        }
+
+        async fn open(
+            &mut self,
+            id: u32,
+            filename: String,
+            pflags: russh_sftp::protocol::OpenFlags,
+            attrs: russh_sftp::protocol::FileAttributes,
+        ) -> Result<russh_sftp::protocol::Handle, Self::Error> {
+            let mut state = self.state.lock().await;
+            let write_mode = pflags.contains(russh_sftp::protocol::OpenFlags::WRITE)
+                || pflags.contains(russh_sftp::protocol::OpenFlags::CREATE);
+            let buffer = if write_mode {
+                state.files.insert(
+                    filename.clone(),
+                    (Vec::new(), attrs.permissions.unwrap_or(0o644) & 0o7777),
+                );
+                Vec::new()
+            } else {
+                let (data, _) = state
+                    .files
+                    .get(&filename)
+                    .ok_or(russh_sftp::protocol::StatusCode::NoSuchFile)?;
+                data.clone()
+            };
+            state.next_handle += 1;
+            let handle = format!("h-{}", state.next_handle);
+            state
+                .handles
+                .insert(handle.clone(), (filename, write_mode, buffer));
+            Ok(russh_sftp::protocol::Handle { id, handle })
+        }
+
+        async fn read(
+            &mut self,
+            id: u32,
+            handle: String,
+            offset: u64,
+            len: u32,
+        ) -> Result<russh_sftp::protocol::Data, Self::Error> {
+            let state = self.state.lock().await;
+            let (_, _, data) = state
+                .handles
+                .get(&handle)
+                .ok_or(russh_sftp::protocol::StatusCode::Failure)?;
+            let start = offset as usize;
+            if start >= data.len() {
+                return Err(russh_sftp::protocol::StatusCode::Eof);
+            }
+            let end = (start + len as usize).min(data.len());
+            Ok(russh_sftp::protocol::Data {
+                id,
+                data: data[start..end].to_vec(),
+            })
+        }
+
+        async fn write(
+            &mut self,
+            id: u32,
+            handle: String,
+            offset: u64,
+            data: Vec<u8>,
+        ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            let mut state = self.state.lock().await;
+            let (filename, _, buf) = state
+                .handles
+                .get_mut(&handle)
+                .ok_or(russh_sftp::protocol::StatusCode::Failure)?;
+            let filename = filename.clone();
+            let start = offset as usize;
+            if buf.len() < start + data.len() {
+                buf.resize(start + data.len(), 0);
+            }
+            buf[start..start + data.len()].copy_from_slice(&data);
+            let updated = buf.clone();
+            if let Some((stored, _)) = state.files.get_mut(&filename) {
+                *stored = updated;
+            }
+            Ok(russh_sftp::protocol::Status {
+                id,
+                status_code: russh_sftp::protocol::StatusCode::Ok,
+                error_message: "ok".to_owned(),
+                language_tag: "en".to_owned(),
+            })
+        }
+
+        async fn close(
+            &mut self,
+            id: u32,
+            handle: String,
+        ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            self.state.lock().await.handles.remove(&handle);
+            Ok(russh_sftp::protocol::Status {
+                id,
+                status_code: russh_sftp::protocol::StatusCode::Ok,
+                error_message: "ok".to_owned(),
+                language_tag: "en".to_owned(),
+            })
+        }
+
+        async fn rename(
+            &mut self,
+            id: u32,
+            oldpath: String,
+            newpath: String,
+        ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            let mut state = self.state.lock().await;
+            let entry = state
+                .files
+                .remove(&oldpath)
+                .ok_or(russh_sftp::protocol::StatusCode::NoSuchFile)?;
+            state.files.insert(newpath, entry);
+            Ok(russh_sftp::protocol::Status {
+                id,
+                status_code: russh_sftp::protocol::StatusCode::Ok,
+                error_message: "ok".to_owned(),
+                language_tag: "en".to_owned(),
+            })
+        }
+
+        async fn remove(
+            &mut self,
+            id: u32,
+            filename: String,
+        ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            let mut state = self.state.lock().await;
+            state
+                .files
+                .remove(&filename)
+                .ok_or(russh_sftp::protocol::StatusCode::NoSuchFile)?;
+            Ok(russh_sftp::protocol::Status {
+                id,
+                status_code: russh_sftp::protocol::StatusCode::Ok,
+                error_message: "ok".to_owned(),
+                language_tag: "en".to_owned(),
+            })
         }
     }
 
@@ -3434,7 +4378,7 @@ mod tests {
         async fn pty_request(
             &mut self,
             channel: ChannelId,
-            _: &str,
+            term: &str,
             _: u32,
             _: u32,
             _: u32,
@@ -3442,7 +4386,58 @@ mod tests {
             _: &[(russh::Pty, u32)],
             session: &mut Session,
         ) -> Result<(), Self::Error> {
+            self.pty_terms.lock().await.push(term.to_owned());
             session.channel_success(channel)?;
+            Ok(())
+        }
+
+        async fn env_request(
+            &mut self,
+            channel: ChannelId,
+            variable_name: &str,
+            variable_value: &str,
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.env_vars
+                .lock()
+                .await
+                .push((variable_name.to_owned(), variable_value.to_owned()));
+            session.channel_success(channel)?;
+            Ok(())
+        }
+
+        async fn agent_request(
+            &mut self,
+            channel: ChannelId,
+            session: &mut Session,
+        ) -> Result<bool, Self::Error> {
+            *self.agent_forward_requests.lock().await += 1;
+            session.channel_success(channel)?;
+            Ok(true)
+        }
+
+        async fn subsystem_request(
+            &mut self,
+            channel_id: ChannelId,
+            name: &str,
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            if name == "sftp" {
+                if let Some(sftp_state) = &self.sftp_state {
+                    if let Some(channel) = self.channels.lock().await.remove(&channel_id) {
+                        session.channel_success(channel_id)?;
+                        russh_sftp::server::run(
+                            channel.into_stream(),
+                            InMemorySftpHandler {
+                                state: Arc::clone(sftp_state),
+                            },
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                }
+            }
+            session.channel_failure(channel_id)?;
             Ok(())
         }
 
@@ -3535,6 +4530,13 @@ mod tests {
             timeout_seconds: 5,
             keepalive_enabled: true,
             keepalive_seconds: 30,
+            forward_agent: false,
+            startup_command: None,
+            term_type: default_term_type(),
+            send_env: Vec::new(),
+            encoding: TerminalEncoding::Utf8,
+            compression: false,
+            algorithm_policy: SshAlgorithmPolicy::Strict,
         }
     }
 
@@ -3542,7 +4544,7 @@ mod tests {
     async fn password_authentication_opens_pty_shell() {
         let (address, fingerprint, server) = start_server().await;
         let mut connection = request(address, AuthType::Password);
-        let (handle, _, _) = connect_authenticated(&mut connection, &fingerprint, None)
+        let (handle, _, _, _) = connect_authenticated(&mut connection, &fingerprint, None)
             .await
             .unwrap();
         let mut channel = handle.channel_open_session().await.unwrap();
@@ -3585,7 +4587,7 @@ mod tests {
             },
         ];
 
-        let (handle, _, _, mut upstream) =
+        let (handle, _, _, _, mut upstream) =
             connect_route_authenticated(&mut target, &target_fingerprint, None)
                 .await
                 .unwrap();
@@ -3649,14 +4651,15 @@ mod tests {
     async fn connection_pool_reuses_transport_until_the_last_lease_is_released() {
         let (address, fingerprint, server) = start_server().await;
         let mut connection = request(address, AuthType::Password);
-        let (handle, _, forwards) = connect_authenticated(&mut connection, &fingerprint, None)
-            .await
-            .unwrap();
+        let (handle, _, forwards, agent_forward) =
+            connect_authenticated(&mut connection, &fingerprint, None)
+                .await
+                .unwrap();
         let pool = ConnectionPool::default();
         let first = pool
             .adopt(
                 "saved-route".to_owned(),
-                PooledConnection::new(handle, forwards, Vec::new()),
+                PooledConnection::new(handle, forwards, agent_forward, Vec::new()),
             )
             .unwrap();
         let second = pool.acquire("saved-route").unwrap().unwrap();
@@ -3676,7 +4679,7 @@ mod tests {
         let (ssh_address, fingerprint, ssh_server) = start_server().await;
         let (echo_address, echo_server) = start_echo_server().await;
         let mut connection = request(ssh_address, AuthType::Password);
-        let (handle, _, _) = connect_authenticated(&mut connection, &fingerprint, None)
+        let (handle, _, _, _) = connect_authenticated(&mut connection, &fingerprint, None)
             .await
             .unwrap();
         let handle = Arc::new(handle);
@@ -3745,7 +4748,7 @@ mod tests {
         let (ssh_address, fingerprint, ssh_server) = start_server().await;
         let (echo_address, echo_server) = start_echo_server().await;
         let mut connection = request(ssh_address, AuthType::Password);
-        let (handle, _, forwards) = connect_authenticated(&mut connection, &fingerprint, None)
+        let (handle, _, forwards, _) = connect_authenticated(&mut connection, &fingerprint, None)
             .await
             .unwrap();
         let handle = Arc::new(handle);
@@ -3793,7 +4796,7 @@ mod tests {
         let (ssh_address, fingerprint, ssh_server) = start_server().await;
         let (echo_address, echo_server) = start_echo_server().await;
         let mut connection = request(ssh_address, AuthType::Password);
-        let (handle, _, _) = connect_authenticated(&mut connection, &fingerprint, None)
+        let (handle, _, _, _) = connect_authenticated(&mut connection, &fingerprint, None)
             .await
             .unwrap();
         let handle = Arc::new(handle);
@@ -3844,7 +4847,7 @@ mod tests {
         let (ssh_address, fingerprint, ssh_server) = start_server().await;
         let (echo_address, echo_server) = start_echo_server().await;
         let mut connection = request(ssh_address, AuthType::Password);
-        let (handle, _, _) = connect_authenticated(&mut connection, &fingerprint, None)
+        let (handle, _, _, _) = connect_authenticated(&mut connection, &fingerprint, None)
             .await
             .unwrap();
         let handle = Arc::new(handle);
@@ -3883,7 +4886,7 @@ mod tests {
         let (address, _, server) = start_server().await;
         let captured_key = Arc::new(std::sync::Mutex::new(None));
         let mut handle = client::connect(
-            Arc::new(client_config(None)),
+            Arc::new(client_config(None, false, SshAlgorithmPolicy::Strict)),
             address,
             ProbeHandler { captured_key },
         )
@@ -3915,7 +4918,7 @@ mod tests {
         for index in 0..10 {
             let mut connection = request(address, AuthType::Password);
             connection.name = format!("session-{index}");
-            let (handle, _, _) = connect_authenticated(&mut connection, &fingerprint, None)
+            let (handle, _, _, _) = connect_authenticated(&mut connection, &fingerprint, None)
                 .await
                 .unwrap();
             handles.push(handle);
@@ -3976,7 +4979,7 @@ mod tests {
         let startup_output = vec![b'L'; OUTPUT_SIZE];
         let (address, fingerprint, server) = start_server_with_output(startup_output).await;
         let mut connection = request(address, AuthType::Password);
-        let (handle, _, _) = connect_authenticated(&mut connection, &fingerprint, None)
+        let (handle, _, _, _) = connect_authenticated(&mut connection, &fingerprint, None)
             .await
             .unwrap();
         let channel = handle.channel_open_session().await.unwrap();
@@ -4037,7 +5040,7 @@ mod tests {
         .to_vec();
         let (address, fingerprint, server) = start_server_with_output(expected.clone()).await;
         let mut connection = request(address, AuthType::Password);
-        let (handle, _, _) = connect_authenticated(&mut connection, &fingerprint, None)
+        let (handle, _, _, _) = connect_authenticated(&mut connection, &fingerprint, None)
             .await
             .unwrap();
         let mut channel = handle.channel_open_session().await.unwrap();
@@ -4084,7 +5087,7 @@ mod tests {
         connection.password = None;
         connection.private_key_path = Some(key_path.to_string_lossy().into_owned());
 
-        let (handle, _, _) = connect_authenticated(&mut connection, &fingerprint, None)
+        let (handle, _, _, _) = connect_authenticated(&mut connection, &fingerprint, None)
             .await
             .unwrap();
         handle
@@ -4127,7 +5130,7 @@ mod tests {
             connection.password = None;
             connection.private_key_path = Some(path.to_string_lossy().into_owned());
             connection.private_key_passphrase = passphrase;
-            let (handle, _, _) = connect_authenticated(&mut connection, &fingerprint, None)
+            let (handle, _, _, _) = connect_authenticated(&mut connection, &fingerprint, None)
                 .await
                 .unwrap();
             handle
@@ -4168,6 +5171,8 @@ mod tests {
             Duration::from_secs(5),
             path.clone(),
             None,
+            false,
+            SshAlgorithmPolicy::Strict,
         )
         .await
         .unwrap();
@@ -4192,10 +5197,371 @@ mod tests {
             Duration::from_secs(5),
             path,
             None,
+            false,
+            SshAlgorithmPolicy::Strict,
         )
         .await
         .unwrap();
         assert!(matches!(second.status, HostKeyStatus::Trusted));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn agent_forward_bridges_loopback_agent_and_tears_down_on_shutdown() {
+        let (agent_address, agent_server) = start_echo_server().await;
+        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let fingerprint = host_key
+            .public_key()
+            .fingerprint(HashAlg::Sha256)
+            .to_string();
+        let config = Arc::new(server::Config {
+            auth_rejection_time: Duration::from_millis(1),
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            keys: vec![host_key],
+            ..Default::default()
+        });
+        let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let ssh_address = socket.local_addr().unwrap();
+        drop(socket);
+
+        let (server_handle_tx, server_handle_rx) = oneshot::channel();
+        #[derive(Clone)]
+        struct AgentForwardServer {
+            handle_tx: Arc<Mutex<Option<oneshot::Sender<server::Handle>>>>,
+        }
+        impl server::Server for AgentForwardServer {
+            type Handler = Self;
+            fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self::Handler {
+                self.clone()
+            }
+        }
+        impl server::Handler for AgentForwardServer {
+            type Error = russh::Error;
+            async fn auth_password(&mut self, user: &str, pwd: &str) -> Result<Auth, Self::Error> {
+                Ok(if user == "terminalt" && pwd == "test-secret" {
+                    Auth::Accept
+                } else {
+                    Auth::reject()
+                })
+            }
+            async fn channel_open_session(
+                &mut self,
+                _: Channel<Msg>,
+                reply: server::ChannelOpenHandle,
+                session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                if let Some(tx) = self.handle_tx.lock().await.take() {
+                    let _ = tx.send(session.handle());
+                }
+                reply.accept().await;
+                Ok(())
+            }
+            async fn agent_request(
+                &mut self,
+                channel: ChannelId,
+                session: &mut Session,
+            ) -> Result<bool, Self::Error> {
+                session.channel_success(channel)?;
+                Ok(true)
+            }
+        }
+
+        let server_task = tokio::spawn(async move {
+            let mut srv = AgentForwardServer {
+                handle_tx: Arc::new(Mutex::new(Some(server_handle_tx))),
+            };
+            let _ = srv.run_on_address(config, ssh_address).await;
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let mut conn = request(ssh_address, AuthType::Password);
+        conn.forward_agent = true;
+        let (handle, _, _, agent_forward) = connect_authenticated_over_stream(
+            &mut conn,
+            &fingerprint,
+            None,
+            None,
+            AgentForwardEndpoint::LoopbackTcp(agent_address),
+            true,
+        )
+        .await
+        .unwrap();
+
+        let channel = handle.channel_open_session().await.unwrap();
+        channel.agent_forward(true).await.unwrap();
+
+        let srv_handle = server_handle_rx.await.unwrap();
+        let agent_chan = srv_handle.channel_open_agent().await.unwrap();
+        let mut agent_stream = agent_chan.into_stream();
+        agent_stream.write_all(b"agent-sign-req").await.unwrap();
+        let mut echoed = [0_u8; 14];
+        agent_stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"agent-sign-req");
+
+        agent_forward.shutdown();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(srv_handle.channel_open_agent().await.is_err());
+
+        handle
+            .disconnect(russh::Disconnect::ByApplication, "test complete", "")
+            .await
+            .unwrap();
+        server_task.abort();
+        agent_server.abort();
+    }
+
+    #[tokio::test]
+    async fn agent_forward_disabled_rejects_server_channel_open() {
+        let (agent_address, agent_server) = start_echo_server().await;
+        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let fingerprint = host_key
+            .public_key()
+            .fingerprint(HashAlg::Sha256)
+            .to_string();
+        let config = Arc::new(server::Config {
+            auth_rejection_time: Duration::from_millis(1),
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            keys: vec![host_key],
+            ..Default::default()
+        });
+        let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let ssh_address = socket.local_addr().unwrap();
+        drop(socket);
+
+        let (server_handle_tx, server_handle_rx) = oneshot::channel();
+        #[derive(Clone)]
+        struct ProbingServer {
+            handle_tx: Arc<Mutex<Option<oneshot::Sender<server::Handle>>>>,
+        }
+        impl server::Server for ProbingServer {
+            type Handler = Self;
+            fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self::Handler {
+                self.clone()
+            }
+        }
+        impl server::Handler for ProbingServer {
+            type Error = russh::Error;
+            async fn auth_password(&mut self, user: &str, pwd: &str) -> Result<Auth, Self::Error> {
+                Ok(if user == "terminalt" && pwd == "test-secret" {
+                    Auth::Accept
+                } else {
+                    Auth::reject()
+                })
+            }
+            async fn channel_open_session(
+                &mut self,
+                _: Channel<Msg>,
+                reply: server::ChannelOpenHandle,
+                session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                if let Some(tx) = self.handle_tx.lock().await.take() {
+                    let _ = tx.send(session.handle());
+                }
+                reply.accept().await;
+                Ok(())
+            }
+        }
+        let server_task = tokio::spawn(async move {
+            let mut srv = ProbingServer {
+                handle_tx: Arc::new(Mutex::new(Some(server_handle_tx))),
+            };
+            let _ = srv.run_on_address(config, ssh_address).await;
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let mut conn = request(ssh_address, AuthType::Password);
+        conn.forward_agent = false;
+        let (handle, _, _, _) = connect_authenticated_over_stream(
+            &mut conn,
+            &fingerprint,
+            None,
+            None,
+            AgentForwardEndpoint::LoopbackTcp(agent_address),
+            true,
+        )
+        .await
+        .unwrap();
+        let _channel = handle.channel_open_session().await.unwrap();
+        let srv_handle = server_handle_rx.await.unwrap();
+        assert!(srv_handle.channel_open_agent().await.is_err());
+
+        handle
+            .disconnect(russh::Disconnect::ByApplication, "test complete", "")
+            .await
+            .unwrap();
+        server_task.abort();
+        agent_server.abort();
+    }
+
+    #[test]
+    fn terminal_codec_decodes_split_gbk_and_gb18030_chunks_and_encodes_input() {
+        for encoding in [TerminalEncoding::Gbk, TerminalEncoding::Gb18030] {
+            let mut codec = TerminalCodec::new(encoding);
+            let sample = "中文终端测试-ABC";
+            let encoded = codec.encode_input(sample.as_bytes());
+            assert_ne!(encoded, sample.as_bytes());
+
+            // Split in the middle of multi-byte Chinese characters
+            let mut decoded = Vec::new();
+            for chunk in encoded.chunks(1) {
+                decoded.extend_from_slice(&codec.decode_output(chunk, false));
+            }
+            decoded.extend_from_slice(&codec.decode_output(&[], true));
+            assert_eq!(String::from_utf8(decoded).unwrap(), sample);
+        }
+    }
+
+    #[tokio::test]
+    async fn compression_compatible_policy_and_pty_env_work_over_loopback() {
+        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let fingerprint = host_key
+            .public_key()
+            .fingerprint(HashAlg::Sha256)
+            .to_string();
+        let server_state = TestServer::default();
+        let pty_terms = Arc::clone(&server_state.pty_terms);
+        let env_vars = Arc::clone(&server_state.env_vars);
+        let config = Arc::new(server::Config {
+            auth_rejection_time: Duration::from_millis(1),
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            keys: vec![host_key],
+            preferred: russh::Preferred {
+                compression: Cow::Borrowed(&[
+                    russh::compression::ZLIB_LEGACY,
+                    russh::compression::ZLIB,
+                ]),
+                ..russh::Preferred::DEFAULT
+            },
+            ..Default::default()
+        });
+        let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = socket.local_addr().unwrap();
+        drop(socket);
+        let server_task = tokio::spawn(async move {
+            let mut srv = server_state;
+            let _ = srv.run_on_address(config, address).await;
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let mut conn = request(address, AuthType::Password);
+        conn.compression = true;
+        conn.algorithm_policy = SshAlgorithmPolicy::Compatible;
+        conn.term_type = "xterm".to_owned();
+        conn.send_env = vec![crate::models::SendEnvEntry {
+            name: "LANG".to_owned(),
+            value: "zh_CN.UTF-8".to_owned(),
+        }];
+
+        let (handle, _, _, _) = connect_authenticated(&mut conn, &fingerprint, None)
+            .await
+            .unwrap();
+        let channel = handle.channel_open_session().await.unwrap();
+        channel
+            .request_pty(true, &conn.term_type, 80, 24, 0, 0, &[])
+            .await
+            .unwrap();
+        for entry in &conn.send_env {
+            channel
+                .set_env(false, &entry.name, &entry.value)
+                .await
+                .unwrap();
+        }
+        channel.request_shell(true).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        assert_eq!(pty_terms.lock().await.as_slice(), ["xterm"]);
+        assert_eq!(
+            env_vars.lock().await.as_slice(),
+            [("LANG".to_owned(), "zh_CN.UTF-8".to_owned())]
+        );
+
+        handle
+            .disconnect(russh::Disconnect::ByApplication, "test complete", "")
+            .await
+            .unwrap();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn sftp_deploy_public_key_creates_0700_0600_and_is_idempotent() {
+        let sftp_state = Arc::new(Mutex::new(InMemorySftpState::default()));
+        {
+            let mut guard = sftp_state.lock().await;
+            guard.dirs.insert("/home/terminalt".to_owned(), 0o755);
+        }
+        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let fingerprint = host_key
+            .public_key()
+            .fingerprint(HashAlg::Sha256)
+            .to_string();
+        let mut srv = TestServer {
+            sftp_state: Some(Arc::clone(&sftp_state)),
+            ..TestServer::default()
+        };
+        let config = Arc::new(server::Config {
+            auth_rejection_time: Duration::from_millis(1),
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            keys: vec![host_key],
+            ..Default::default()
+        });
+        let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = socket.local_addr().unwrap();
+        drop(socket);
+        let server_task = tokio::spawn(async move {
+            let _ = srv.run_on_address(config, address).await;
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let mut conn = request(address, AuthType::Password);
+        let (handle, _, _, _) = connect_authenticated(&mut conn, &fingerprint, None)
+            .await
+            .unwrap();
+
+        let key_pair = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let pub_line = key_pair.public_key().to_openssh().unwrap();
+        let pub_fp = key_pair
+            .public_key()
+            .fingerprint(HashAlg::Sha256)
+            .to_string();
+
+        let mut sftp = None;
+        let first = deploy_public_key_sftp(&handle, &mut sftp, &pub_line, &pub_fp)
+            .await
+            .unwrap();
+        assert!(!first.already_present);
+        assert_eq!(first.remote_path, "/home/terminalt/.ssh/authorized_keys");
+
+        {
+            let guard = sftp_state.lock().await;
+            assert_eq!(guard.dirs.get("/home/terminalt/.ssh"), Some(&0o700));
+            let (content, perms) = guard
+                .files
+                .get("/home/terminalt/.ssh/authorized_keys")
+                .unwrap();
+            assert_eq!(*perms, 0o600);
+            assert!(String::from_utf8_lossy(content).contains(&pub_line));
+        }
+
+        let second = deploy_public_key_sftp(&handle, &mut sftp, &pub_line, &pub_fp)
+            .await
+            .unwrap();
+        assert!(second.already_present);
+        {
+            let guard = sftp_state.lock().await;
+            let (content, _) = guard
+                .files
+                .get("/home/terminalt/.ssh/authorized_keys")
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(content).lines().count(), 1);
+        }
+
+        if let Some(session) = sftp {
+            let _ = session.close().await;
+        }
+        handle
+            .disconnect(russh::Disconnect::ByApplication, "test complete", "")
+            .await
+            .unwrap();
+        server_task.abort();
     }
 }

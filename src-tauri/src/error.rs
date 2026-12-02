@@ -199,6 +199,45 @@ impl AppError {
         )
     }
 
+    pub fn agent_forward(
+        code: &'static str,
+        message: impl Into<String>,
+        details: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        Self::new(
+            code,
+            "agent-forward",
+            message,
+            Some(details.into()),
+            retryable,
+        )
+    }
+
+    pub fn ssh_config_import(
+        code: &'static str,
+        message: impl Into<String>,
+        details: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        Self::new(
+            code,
+            "ssh-config-import",
+            message,
+            Some(details.into()),
+            retryable,
+        )
+    }
+
+    pub fn ssh_key(
+        code: &'static str,
+        message: impl Into<String>,
+        details: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        Self::new(code, "ssh-key", message, Some(details.into()), retryable)
+    }
+
     fn new(
         code: &'static str,
         category: &'static str,
