@@ -379,9 +379,9 @@ export function TerminalView({ session, active, settings, onReconnect, onCancelA
       )}
       {session.status !== 'connected' && (
         <div className="terminal-disconnected" role="status">
-          <strong>{session.reconnecting ? '正在重新连接' : session.autoReconnectAt ? `自动重连 ${session.autoReconnectAttempt ?? 1}` : session.status === 'failed' ? '连接失败' : '会话已断开'}</strong>
-          <span>{session.reconnecting ? '正在创建全新的 SSH session、PTY 和 Shell…' : session.autoReconnectAt ? `${Math.max(0, Math.ceil((Date.parse(session.autoReconnectAt) - Date.now()) / 1000))} 秒后重试 · ${session.autoReconnectCode ?? 'NETWORK-DISCONNECTED'}` : session.lastError ?? session.disconnectReason ?? '远端会话不可用'}</span>
-          {!session.reconnecting && <div>{session.autoReconnectAt && onCancelAutoReconnect && <button type="button" onClick={onCancelAutoReconnect}>取消自动重连</button>}<button type="button" onClick={onReconnect}>立即重试</button></div>}
+          <strong>{session.reconnecting ? '正在重新启动' : session.autoReconnectAt ? `自动重连 ${session.autoReconnectAttempt ?? 1}` : session.status === 'failed' ? '连接失败' : session.backend === 'localPty' ? '本地终端已退出' : '会话已断开'}</strong>
+          <span>{session.reconnecting ? (session.backend === 'localPty' ? '正在启动新的本地 ConPTY Shell…' : '正在创建全新的 SSH session、PTY 和 Shell…') : session.autoReconnectAt ? `${Math.max(0, Math.ceil((Date.parse(session.autoReconnectAt) - Date.now()) / 1000))} 秒后重试 · ${session.autoReconnectCode ?? 'NETWORK-DISCONNECTED'}` : session.lastError ?? session.disconnectReason ?? (session.backend === 'localPty' ? '本地 Shell 进程已结束' : '远端会话不可用')}</span>
+          {!session.reconnecting && <div>{session.autoReconnectAt && onCancelAutoReconnect && <button type="button" onClick={onCancelAutoReconnect}>取消自动重连</button>}<button type="button" onClick={onReconnect}>{session.backend === 'localPty' ? '重新启动' : '立即重试'}</button></div>}
         </div>
       )}
       <div
@@ -427,8 +427,8 @@ export function TerminalView({ session, active, settings, onReconnect, onCancelA
         <div className="paste-confirm-backdrop" role="presentation">
           <div className="paste-confirm" role="alertdialog" aria-modal="true" aria-labelledby={`paste-title-${session.id}`}>
             <span className="eyebrow">PASTE PROTECTION</span>
-            <h2 id={`paste-title-${session.id}`}>确认粘贴到远端？</h2>
-            <p>内容包含多行或超过 1,000 个字符，粘贴后可能立即在远端执行。</p>
+            <h2 id={`paste-title-${session.id}`}>{session.backend === 'localPty' ? '确认粘贴到本地终端？' : '确认粘贴到远端？'}</h2>
+            <p>{session.backend === 'localPty' ? '内容包含多行或超过 1,000 个字符，粘贴后可能立即在本地 Shell 中执行。' : '内容包含多行或超过 1,000 个字符，粘贴后可能立即在远端执行。'}</p>
             <pre>{pendingPaste.slice(0, 4_000)}{pendingPaste.length > 4_000 ? '\n…（预览已截断）' : ''}</pre>
             <div>
               <button className="secondary-button" type="button" onClick={() => setPendingPaste(undefined)}>取消</button>

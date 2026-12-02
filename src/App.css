@@ -613,3 +613,54 @@
 .shortcut-recorder button { min-width: 74px; justify-content: center; cursor: pointer; }
 .shortcut-recorder button.recording { border-color: #5f8cff; color: #eaf2ff; background: rgba(39, 91, 180, .38); }
 .shortcut-reset-row { max-width: 680px; margin-top: 14px; padding: 0; }
+
+.backend-badge { display: inline-flex; align-items: center; margin-left: 6px; padding: 1px 6px; border: 1px solid rgba(50, 215, 168, .42); border-radius: 5px; color: #6ee7c6; background: rgba(17, 94, 74, .26); font: 600 8px/1.4 Consolas, monospace; letter-spacing: .04em; flex: none; }
+.backend-chip { display: inline-flex; align-items: center; margin-left: 5px; padding: 0 5px; border: 1px solid rgba(50, 215, 168, .38); border-radius: 4px; color: #6ee7c6; background: rgba(17, 94, 74, .24); font-style: normal; font-size: 9px; line-height: 1.5; }
+.operations-boundary-note, .tunnel-local-note { display: block; margin-top: 6px; color: #8da2bd; font-size: 10px; line-height: 1.45; }
+
+.local-quick-panel { display: grid; gap: 7px; padding: 9px 10px; border: 1px solid rgba(67, 130, 226, .24); border-radius: 9px; background: rgba(6, 18, 34, .65); }
+.local-quick-head { display: flex; align-items: center; justify-content: space-between; color: #9cb4d4; font-size: 10px; font-weight: 600; }
+.local-quick-head > span { display: inline-flex; align-items: center; gap: 6px; }
+.local-quick-head svg { width: 13px; color: #32d7a8; }
+.local-quick-head button { border: 1px solid rgba(78, 119, 172, .3); border-radius: 6px; padding: 2px 8px; color: #8cb2ea; background: rgba(8, 23, 42, .8); cursor: pointer; font-size: 9px; }
+.local-quick-head button:hover { border-color: rgba(95, 140, 255, .55); color: #dce9fc; }
+.local-default-button { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 34px; border: 1px solid rgba(50, 215, 168, .34); border-radius: 7px; padding: 0 10px; color: #d8f8ee; background: rgba(17, 94, 74, .22); cursor: pointer; font-size: 11px; text-align: left; }
+.local-default-button:hover { border-color: rgba(50, 215, 168, .65); background: rgba(17, 94, 74, .34); }
+.local-default-button small { color: #7cdcc0; font: 9px Consolas, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.local-quick-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.local-quick-chips button { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; border: 1px solid rgba(78, 119, 172, .26); border-radius: 6px; padding: 3px 7px; color: #b7c8de; background: rgba(5, 16, 29, .78); cursor: pointer; font-size: 9px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.local-quick-chips button:hover { border-color: rgba(95, 140, 255, .5); color: #eef5ff; }
+.local-quick-chips button span { color: #6ee7c6; font: 600 8px Consolas, monospace; }
+
+.pane-placeholder-actions, .empty-workspace-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 4px; }
+.pane-placeholder-actions button.secondary { border: 1px solid rgba(78, 119, 172, .34); color: #b7c8de; background: rgba(8, 23, 42, .8); }
+.pane-shell-chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-top: 6px; }
+.pane-shell-chips button { border: 1px solid rgba(78, 119, 172, .28); border-radius: 6px; padding: 4px 10px; color: #9cb4d4; background: rgba(7, 19, 35, .82); cursor: pointer; font-size: 10px; }
+.pane-shell-chips button:hover { border-color: #5f8cff; color: #e5effd; }
+
+.local-section-header { max-width: 680px; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 18px 0 8px; }
+.local-section-header > div { display: grid; gap: 2px; }
+.local-section-header strong { font-size: 12px; color: #dce8f8; }
+.local-section-header span { font-size: 10px; color: #7187a4; }
+.local-section-actions { display: flex; align-items: center; gap: 8px; }
+.local-shell-list { max-width: 680px; }
+.local-shell-row { display: grid !important; grid-template-columns: 48px minmax(0, 1fr) auto !important; gap: 10px; align-items: center; }
+.local-kind-badge { display: inline-grid; place-items: center; height: 26px; border: 1px solid rgba(50, 215, 168, .35); border-radius: 6px; color: #6ee7c6; background: rgba(17, 94, 74, .22); font: 600 9px Consolas, monospace; }
+.local-shell-meta { min-width: 0; display: grid; gap: 3px; }
+.local-shell-meta strong { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: #e1ecfb; }
+.local-shell-meta code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #6e85a3; font: 10px Consolas, monospace; }
+.local-default-pill { padding: 1px 6px; border: 1px solid rgba(95, 140, 255, .45); border-radius: 999px; color: #93b7ff; background: rgba(24, 61, 111, .34); font-size: 9px; font-weight: 600; }
+.local-row-actions { display: flex; align-items: center; gap: 6px; }
+.local-empty-note { padding: 16px; color: #6e839e; font-size: 11px; }
+.local-profile-editor { max-width: 680px; margin-top: 12px; padding: 16px; display: grid; gap: 14px; }
+.local-editor-head { display: flex; align-items: center; justify-content: space-between; }
+.local-editor-head strong { font-size: 13px; color: #e1ecfb; }
+.local-editor-head span { color: #7088a6; font-size: 10px; }
+.local-editor-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.local-editor-wide { grid-column: 1 / -1; }
+.local-editor-grid select { width: 100%; height: 39px; border: 1px solid rgba(82, 124, 178, .28); border-radius: 8px; padding: 0 11px; color: #dbe7f6; background: rgba(3, 11, 21, .8); font-size: 11px; }
+.local-env-section { display: grid; gap: 8px; padding-top: 10px; border-top: 1px solid var(--border); }
+.local-env-head { display: flex; align-items: center; justify-content: space-between; color: #93a6bf; font-size: 10px; font-weight: 600; }
+.local-env-row { display: grid; grid-template-columns: 1fr 1fr auto; gap: 8px; align-items: center; }
+.local-env-row input { height: 34px; border: 1px solid rgba(82, 124, 178, .28); border-radius: 7px; padding: 0 10px; color: #dbe7f6; background: rgba(3, 11, 21, .8); font: 11px Consolas, monospace; }
+.local-editor-actions { display: flex; justify-content: flex-end; gap: 8px; }

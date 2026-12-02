@@ -73,15 +73,28 @@ pub enum SessionCommand {
     Close,
 }
 
-enum SessionEntry {
+#[derive(Debug)]
+pub enum LocalPtyCommand {
+    Data(Vec<u8>),
+    Resize { columns: u16, rows: u16 },
+    Close,
+}
+
+enum SessionBackend {
     Mock {
         cancellation: oneshot::Sender<()>,
-        completion: oneshot::Receiver<()>,
     },
     Ssh {
         commands: mpsc::Sender<SessionCommand>,
-        completion: oneshot::Receiver<()>,
     },
+    LocalPty {
+        commands: mpsc::Sender<LocalPtyCommand>,
+    },
+}
+
+struct SessionEntry {
+    backend: SessionBackend,
+    completion: oneshot::Receiver<()>,
 }
 
 #[derive(Default)]
@@ -98,8 +111,8 @@ impl SessionRegistry {
     ) -> Result<(), AppError> {
         self.insert(
             session_id,
-            SessionEntry::Mock {
-                cancellation,
+            SessionEntry {
+                backend: SessionBackend::Mock { cancellation },
                 completion,
             },
         )
@@ -113,8 +126,23 @@ impl SessionRegistry {
     ) -> Result<(), AppError> {
         self.insert(
             session_id,
-            SessionEntry::Ssh {
-                commands,
+            SessionEntry {
+                backend: SessionBackend::Ssh { commands },
+                completion,
+            },
+        )
+    }
+
+    pub fn insert_local_pty(
+        &self,
+        session_id: String,
+        commands: mpsc::Sender<LocalPtyCommand>,
+        completion: oneshot::Receiver<()>,
+    ) -> Result<(), AppError> {
+        self.insert(
+            session_id,
+            SessionEntry {
+                backend: SessionBackend::LocalPty { commands },
                 completion,
             },
         )
@@ -140,6 +168,32 @@ impl SessionRegistry {
         Ok(sessions.contains_key(session_id))
     }
 
+    pub fn write_data(&self, session_id: &str, data: Vec<u8>) -> Result<(), AppError> {
+        let sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| AppError::session_registry_unavailable())?;
+        let entry = sessions
+            .get(session_id)
+            .ok_or_else(|| AppError::session_not_found(session_id))?;
+        match &entry.backend {
+            SessionBackend::Ssh { commands } => commands
+                .try_send(SessionCommand::Data(data))
+                .map_err(|error| AppError::session_command_failed(error.to_string())),
+            SessionBackend::LocalPty { commands } => commands
+                .try_send(LocalPtyCommand::Data(data))
+                .map_err(|error| {
+                    AppError::local_pty(
+                        "LOCAL-PTY-IO-FAILED",
+                        "无法向本地终端写入输入",
+                        error.to_string(),
+                        true,
+                    )
+                }),
+            SessionBackend::Mock { .. } => Err(AppError::invalid_session_operation()),
+        }
+    }
+
     pub fn send(&self, session_id: &str, command: SessionCommand) -> Result<(), AppError> {
         let sessions = self
             .sessions
@@ -148,15 +202,19 @@ impl SessionRegistry {
         let entry = sessions
             .get(session_id)
             .ok_or_else(|| AppError::session_not_found(session_id))?;
-        match entry {
-            SessionEntry::Ssh { commands, .. } => commands
+        match &entry.backend {
+            SessionBackend::Ssh { commands } => commands
                 .try_send(command)
                 .map_err(|error| AppError::session_command_failed(error.to_string())),
-            SessionEntry::Mock { .. } => Err(AppError::invalid_session_operation()),
+            SessionBackend::LocalPty { .. } => Err(AppError::local_pty_unsupported()),
+            SessionBackend::Mock { .. } => Err(AppError::invalid_session_operation()),
         }
     }
 
     pub fn resize(&self, session_id: &str, columns: u16, rows: u16) -> Result<(), AppError> {
+        if columns == 0 || rows == 0 {
+            return Err(AppError::validation("终端尺寸必须大于 0"));
+        }
         let sessions = self
             .sessions
             .lock()
@@ -164,10 +222,25 @@ impl SessionRegistry {
         let entry = sessions
             .get(session_id)
             .ok_or_else(|| AppError::session_not_found(session_id))?;
-        if let SessionEntry::Ssh { commands, .. } = entry {
-            commands
-                .try_send(SessionCommand::Resize { columns, rows })
-                .map_err(|error| AppError::session_command_failed(error.to_string()))?;
+        match &entry.backend {
+            SessionBackend::Ssh { commands } => {
+                commands
+                    .try_send(SessionCommand::Resize { columns, rows })
+                    .map_err(|error| AppError::session_command_failed(error.to_string()))?;
+            }
+            SessionBackend::LocalPty { commands } => {
+                commands
+                    .try_send(LocalPtyCommand::Resize { columns, rows })
+                    .map_err(|error| {
+                        AppError::local_pty(
+                            "LOCAL-PTY-IO-FAILED",
+                            "无法调整本地终端尺寸",
+                            error.to_string(),
+                            true,
+                        )
+                    })?;
+            }
+            SessionBackend::Mock { .. } => {}
         }
         Ok(())
     }
@@ -178,19 +251,7 @@ impl SessionRegistry {
         path: String,
         cursor: Option<String>,
     ) -> Result<RemoteDirectoryListing, AppError> {
-        let commands = {
-            let sessions = self
-                .sessions
-                .lock()
-                .map_err(|_| AppError::session_registry_unavailable())?;
-            match sessions
-                .get(session_id)
-                .ok_or_else(|| AppError::session_not_found(session_id))?
-            {
-                SessionEntry::Ssh { commands, .. } => commands.clone(),
-                SessionEntry::Mock { .. } => return Err(AppError::invalid_session_operation()),
-            }
-        };
+        let commands = self.ssh_commands(session_id)?;
         let (response, receiver) = oneshot::channel();
         commands
             .send(SessionCommand::ListRemoteDirectory {
@@ -395,12 +456,13 @@ impl SessionRegistry {
             .sessions
             .lock()
             .map_err(|_| AppError::session_registry_unavailable())?;
-        match sessions
+        let entry = sessions
             .get(session_id)
-            .ok_or_else(|| AppError::session_not_found(session_id))?
-        {
-            SessionEntry::Ssh { commands, .. } => Ok(commands.clone()),
-            SessionEntry::Mock { .. } => Err(AppError::invalid_session_operation()),
+            .ok_or_else(|| AppError::session_not_found(session_id))?;
+        match &entry.backend {
+            SessionBackend::Ssh { commands } => Ok(commands.clone()),
+            SessionBackend::LocalPty { .. } => Err(AppError::local_pty_unsupported()),
+            SessionBackend::Mock { .. } => Err(AppError::invalid_session_operation()),
         }
     }
 
@@ -412,12 +474,15 @@ impl SessionRegistry {
         let session = sessions
             .remove(session_id)
             .ok_or_else(|| AppError::session_not_found(session_id))?;
-        match session {
-            SessionEntry::Mock { cancellation, .. } => {
+        match session.backend {
+            SessionBackend::Mock { cancellation } => {
                 let _ = cancellation.send(());
             }
-            SessionEntry::Ssh { commands, .. } => {
+            SessionBackend::Ssh { commands } => {
                 let _ = commands.try_send(SessionCommand::Close);
+            }
+            SessionBackend::LocalPty { commands } => {
+                let _ = commands.try_send(LocalPtyCommand::Close);
             }
         }
         Ok(())
@@ -439,22 +504,18 @@ impl SessionRegistry {
                 .map_err(|_| AppError::session_registry_unavailable())?;
             let mut completions = Vec::with_capacity(sessions.len());
             for (_, session) in sessions.drain() {
-                match session {
-                    SessionEntry::Mock {
-                        cancellation,
-                        completion,
-                    } => {
+                match session.backend {
+                    SessionBackend::Mock { cancellation } => {
                         let _ = cancellation.send(());
-                        completions.push(completion);
                     }
-                    SessionEntry::Ssh {
-                        commands,
-                        completion,
-                    } => {
+                    SessionBackend::Ssh { commands } => {
                         let _ = commands.try_send(SessionCommand::Close);
-                        completions.push(completion);
+                    }
+                    SessionBackend::LocalPty { commands } => {
+                        let _ = commands.try_send(LocalPtyCommand::Close);
                     }
                 }
+                completions.push(session.completion);
             }
             completions
         };
@@ -604,5 +665,114 @@ mod tests {
         let receiver = registry.register("operation-1".to_owned()).unwrap();
         registry.cancel("operation-1").unwrap();
         assert!(receiver.blocking_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn local_pty_session_supports_write_resize_close_and_rejects_ssh_operations() {
+        use super::LocalPtyCommand;
+        use crate::models::{
+            TransferConflictPolicy, TransferDirection, TunnelKind, TunnelProfile, TunnelStartPolicy,
+        };
+
+        let registry = SessionRegistry::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
+        registry
+            .insert_local_pty("local-1".to_owned(), tx, completion_rx)
+            .unwrap();
+
+        registry
+            .write_data("local-1", b"echo hi\r".to_vec())
+            .unwrap();
+        match rx.recv().await.unwrap() {
+            LocalPtyCommand::Data(data) => assert_eq!(data, b"echo hi\r"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        registry.resize("local-1", 120, 40).unwrap();
+        match rx.recv().await.unwrap() {
+            LocalPtyCommand::Resize { columns, rows } => {
+                assert_eq!((columns, rows), (120, 40));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert_eq!(
+            registry
+                .list_remote_directory("local-1", ".".to_owned(), None)
+                .await
+                .unwrap_err()
+                .code,
+            "LOCAL-PTY-UNSUPPORTED"
+        );
+        assert_eq!(
+            registry.collect_metrics("local-1").await.unwrap_err().code,
+            "LOCAL-PTY-UNSUPPORTED"
+        );
+        assert_eq!(
+            registry
+                .start_transfer(
+                    "local-1",
+                    TransferDirection::Upload,
+                    vec!["a.txt".to_owned()],
+                    "/tmp".to_owned(),
+                    TransferConflictPolicy::Overwrite,
+                )
+                .await
+                .unwrap_err()
+                .code,
+            "LOCAL-PTY-UNSUPPORTED"
+        );
+        assert_eq!(
+            registry
+                .cancel_transfer("local-1", "task-1".to_owned())
+                .unwrap_err()
+                .code,
+            "LOCAL-PTY-UNSUPPORTED"
+        );
+        assert_eq!(
+            registry
+                .start_tunnel(
+                    "local-1",
+                    TunnelProfile {
+                        id: "t1".to_owned(),
+                        name: "t1".to_owned(),
+                        connection_id: "c1".to_owned(),
+                        kind: TunnelKind::Local,
+                        bind_host: "127.0.0.1".to_owned(),
+                        bind_port: 8080,
+                        target_host: Some("127.0.0.1".to_owned()),
+                        target_port: Some(80),
+                        start_policy: TunnelStartPolicy::Manual,
+                        created_at: String::new(),
+                        updated_at: String::new(),
+                    },
+                )
+                .await
+                .unwrap_err()
+                .code,
+            "LOCAL-PTY-UNSUPPORTED"
+        );
+
+        registry.close("local-1").unwrap();
+        assert!(matches!(rx.recv().await.unwrap(), LocalPtyCommand::Close));
+        assert_eq!(registry.size().unwrap(), 0);
+
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(8);
+        let (completion_tx2, completion_rx2) = tokio::sync::oneshot::channel();
+        registry
+            .insert_local_pty("local-2".to_owned(), tx2, completion_rx2)
+            .unwrap();
+        drop(completion_tx);
+        let closer = tokio::spawn(async move {
+            if matches!(rx2.recv().await, Some(LocalPtyCommand::Close)) {
+                let _ = completion_tx2.send(());
+            }
+        });
+        assert!(registry
+            .close_all_bounded(Duration::from_secs(1))
+            .await
+            .unwrap());
+        closer.await.unwrap();
     }
 }

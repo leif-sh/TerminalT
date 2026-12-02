@@ -5,6 +5,7 @@ mod credentials;
 mod diagnostics;
 mod error;
 mod known_hosts;
+mod local_pty;
 mod models;
 mod network;
 mod quick_commands;
@@ -21,14 +22,15 @@ use error::AppError;
 use models::{
     AgentIdentityInfo, AssetTransferSummary, AuthType, AuthenticationPromptResponse,
     ConnectionAssetSnapshot, ConnectionGroup, ConnectionProfile, ConnectionProgressPayload,
-    ConnectionRequest, ConnectionTestResult, GroupNameRequest, HealthResponse, HostKeyAction,
-    HostKeyApproval, HostKeyInspection, HostKeyStatus, JumpHostRequest, KeepaliveSettings,
-    ReconnectSavedSessionRequest, RemoteDirectoryListing, SaveConnectionRequest, SaveTunnelRequest,
-    SavedSessionRequest, SessionOutputPayload, SessionState, SessionStatus, SessionStatusPayload,
-    TransferConflictPolicy, TransferDirection, TransferTask, TunnelProfile, TunnelRuntimeState,
-    WindowState,
+    ConnectionRequest, ConnectionTestResult, DetectedLocalShell, GroupNameRequest, HealthResponse,
+    HostKeyAction, HostKeyApproval, HostKeyInspection, HostKeyStatus, JumpHostRequest,
+    KeepaliveSettings, LocalProfileSnapshot, LocalTerminalProfile, ReconnectSavedSessionRequest,
+    RemoteDirectoryListing, SaveConnectionRequest, SaveLocalProfileRequest, SaveTunnelRequest,
+    SavedSessionRequest, SessionBackendKind, SessionOutputPayload, SessionState, SessionStatus,
+    SessionStatusPayload, StartLocalSessionRequest, TransferConflictPolicy, TransferDirection,
+    TransferTask, TunnelProfile, TunnelRuntimeState, WindowState,
 };
-use session::{OperationRegistry, SessionCommand, SessionRegistry};
+use session::{OperationRegistry, SessionRegistry};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::{sync::oneshot, time};
 use uuid::Uuid;
@@ -401,6 +403,7 @@ fn create_mock_session(
         title: "架构验证会话".to_owned(),
         status: SessionStatus::Connected,
         started_at,
+        backend: SessionBackendKind::Ssh,
     })
 }
 
@@ -456,7 +459,62 @@ fn write_session(
     session_id: String,
     data: Vec<u8>,
 ) -> Result<(), AppError> {
-    registry.send(&session_id, SessionCommand::Data(data))
+    registry.write_data(&session_id, data)
+}
+
+#[tauri::command]
+fn detect_local_shells() -> Vec<DetectedLocalShell> {
+    local_pty::detect_local_shells()
+}
+
+#[tauri::command]
+fn list_local_profiles(
+    store: State<'_, local_pty::LocalProfileStore>,
+) -> Result<LocalProfileSnapshot, AppError> {
+    store.load()
+}
+
+#[tauri::command]
+fn save_local_profile(
+    store: State<'_, local_pty::LocalProfileStore>,
+    request: SaveLocalProfileRequest,
+) -> Result<LocalTerminalProfile, AppError> {
+    store.save_profile(request)
+}
+
+#[tauri::command]
+fn delete_local_profile(
+    store: State<'_, local_pty::LocalProfileStore>,
+    profile_id: String,
+) -> Result<(), AppError> {
+    store.delete_profile(&profile_id)
+}
+
+#[tauri::command]
+fn set_default_local_profile(
+    store: State<'_, local_pty::LocalProfileStore>,
+    profile_id: Option<String>,
+) -> Result<LocalProfileSnapshot, AppError> {
+    store.set_default_profile(profile_id)
+}
+
+#[tauri::command]
+async fn start_local_session(
+    app: AppHandle,
+    store: State<'_, local_pty::LocalProfileStore>,
+    request: StartLocalSessionRequest,
+) -> Result<SessionState, AppError> {
+    local_pty::start_local_session(app, &store, request).await
+}
+
+#[tauri::command]
+async fn restart_local_session(
+    app: AppHandle,
+    store: State<'_, local_pty::LocalProfileStore>,
+    session_id: String,
+    request: StartLocalSessionRequest,
+) -> Result<SessionState, AppError> {
+    local_pty::restart_local_session(app, &store, session_id, request).await
 }
 
 #[tauri::command]
@@ -1313,6 +1371,9 @@ pub fn run() {
             app.manage(transfer_registry::TransferRegistry::new(
                 data_dir.join("transfers.json"),
             ));
+            app.manage(local_pty::LocalProfileStore::new(
+                data_dir.join("local-profiles.json"),
+            ));
             let diagnostics = diagnostics::DiagnosticLog::new(data_dir.join("logs"));
             diagnostics.record(
                 "application-start",
@@ -1397,6 +1458,13 @@ pub fn run() {
             write_session,
             resize_session,
             close_session,
+            detect_local_shells,
+            list_local_profiles,
+            save_local_profile,
+            delete_local_profile,
+            set_default_local_profile,
+            start_local_session,
+            restart_local_session,
             list_remote_directory,
             create_remote_directory,
             rename_remote_entry,

@@ -27,6 +27,13 @@ import type { WorkspaceSnapshot } from '../domain/workspace/types'
 import type { QuickCommandSnapshot, RemoteTextFile, ServerMetricsSnapshot } from '../domain/operations/types'
 import type { RemoteDirectoryListing, TransferConflictPolicy, TransferDirection, TransferProgressPayload, TransferTask } from '../domain/sftp/types'
 import type { SaveTunnelRequest, TunnelProfile, TunnelRuntimeState, TunnelStatusPayload } from '../domain/tunnel/types'
+import type {
+  DetectedLocalShell,
+  LocalProfileSnapshot,
+  LocalTerminalProfile,
+  SaveLocalProfileRequest,
+  StartLocalSessionRequest,
+} from '../domain/local/types'
 
 export interface HealthResponse {
   status: 'ok'
@@ -121,9 +128,9 @@ export async function loadWorkspace(): Promise<WorkspaceLoadResult> {
   if (!isTauriRuntime()) {
     try {
       const snapshot = JSON.parse(localStorage.getItem('terminalt-workspace-v1') ?? 'null') as WorkspaceSnapshot | null
-      return { snapshot: snapshot ?? { schemaVersion: 1, tabs: [], recentlyClosed: [] } }
+      return { snapshot: snapshot ?? { schemaVersion: 2, tabs: [], recentlyClosed: [] } }
     } catch {
-      return { snapshot: { schemaVersion: 1, tabs: [], recentlyClosed: [] }, warningCode: 'WORKSPACE-SCHEMA-INVALID' }
+      return { snapshot: { schemaVersion: 2, tabs: [], recentlyClosed: [] }, warningCode: 'WORKSPACE-SCHEMA-INVALID' }
     }
   }
   return invoke<WorkspaceLoadResult>('load_workspace')
@@ -567,6 +574,119 @@ function toPreviewRequest(profile: ConnectionProfile, secret?: string): Connecti
     columns: 80,
     rows: 24,
   }
+}
+
+const previewLocalProfilesKey = 'terminalt-preview-local-profiles-v1'
+
+const previewDetectedShells: DetectedLocalShell[] = [
+  { id: 'detected-pwsh', name: 'PowerShell 7', shellKind: 'pwsh', executable: 'pwsh.exe', args: [], available: true },
+  { id: 'detected-powershell', name: 'Windows PowerShell', shellKind: 'powershell', executable: 'powershell.exe', args: [], available: true },
+  { id: 'detected-cmd', name: '命令提示符 (CMD)', shellKind: 'cmd', executable: 'cmd.exe', args: [], available: true },
+]
+
+function readPreviewLocalProfiles(): LocalProfileSnapshot {
+  try {
+    const raw = localStorage.getItem(previewLocalProfilesKey)
+    if (raw) return JSON.parse(raw) as LocalProfileSnapshot
+  } catch {
+    // ignore corrupt preview storage
+  }
+  return { schemaVersion: 1, profiles: [] }
+}
+
+function writePreviewLocalProfiles(snapshot: LocalProfileSnapshot): void {
+  localStorage.setItem(previewLocalProfilesKey, JSON.stringify(snapshot))
+}
+
+export async function detectLocalShells(): Promise<DetectedLocalShell[]> {
+  if (!isTauriRuntime()) return previewDetectedShells
+  return invoke<DetectedLocalShell[]>('detect_local_shells')
+}
+
+export async function listLocalProfiles(): Promise<LocalProfileSnapshot> {
+  if (!isTauriRuntime()) return readPreviewLocalProfiles()
+  return invoke<LocalProfileSnapshot>('list_local_profiles')
+}
+
+export async function saveLocalProfile(request: SaveLocalProfileRequest): Promise<LocalTerminalProfile> {
+  if (!isTauriRuntime()) {
+    const snapshot = readPreviewLocalProfiles()
+    const now = new Date().toISOString()
+    const existing = snapshot.profiles.find((item) => item.id === request.id)
+    const profile: LocalTerminalProfile = {
+      id: request.id ?? crypto.randomUUID(),
+      name: request.name,
+      shellKind: request.shellKind,
+      executable: request.executable,
+      args: request.args,
+      workingDirectory: request.workingDirectory,
+      env: request.env,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    }
+    snapshot.profiles = [...snapshot.profiles.filter((item) => item.id !== profile.id), profile]
+    writePreviewLocalProfiles(snapshot)
+    return profile
+  }
+  return invoke<LocalTerminalProfile>('save_local_profile', { request })
+}
+
+export async function deleteLocalProfile(profileId: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    const snapshot = readPreviewLocalProfiles()
+    snapshot.profiles = snapshot.profiles.filter((item) => item.id !== profileId)
+    if (snapshot.defaultProfileId === profileId) snapshot.defaultProfileId = undefined
+    writePreviewLocalProfiles(snapshot)
+    return
+  }
+  await invoke('delete_local_profile', { profileId })
+}
+
+export async function setDefaultLocalProfile(profileId?: string): Promise<LocalProfileSnapshot> {
+  if (!isTauriRuntime()) {
+    const snapshot = readPreviewLocalProfiles()
+    snapshot.defaultProfileId = profileId || undefined
+    writePreviewLocalProfiles(snapshot)
+    return snapshot
+  }
+  return invoke<LocalProfileSnapshot>('set_default_local_profile', { profileId: profileId ?? null })
+}
+
+export async function startLocalSession(request: StartLocalSessionRequest): Promise<SessionState> {
+  if (!isTauriRuntime()) {
+    const session: SessionState = {
+      id: crypto.randomUUID(),
+      title: request.title ?? '本地终端 (预览)',
+      status: 'connected',
+      startedAt: new Date().toISOString(),
+      backend: 'localPty',
+    }
+    window.setTimeout(() => {
+      browserStatusHandlers.forEach((handler) => handler({ sessionId: session.id, status: 'connected' }))
+      emitBrowserOutput(
+        session.id,
+        `\u001b[38;2;50;215;168m${session.title} (浏览器预览模拟)\u001b[0m\r\nPS C:\\Users\\TerminalT> `,
+      )
+    }, 60)
+    return session
+  }
+  return invoke<SessionState>('start_local_session', { request })
+}
+
+export async function restartLocalSession(sessionId: string, request: StartLocalSessionRequest): Promise<SessionState> {
+  if (!isTauriRuntime()) {
+    const session: SessionState = {
+      id: sessionId,
+      title: request.title ?? '本地终端 (预览)',
+      status: 'connected',
+      startedAt: new Date().toISOString(),
+      backend: 'localPty',
+    }
+    browserStatusHandlers.forEach((handler) => handler({ sessionId, status: 'connected' }))
+    emitBrowserOutput(sessionId, '\r\n\u001b[32mLocal shell restarted.\u001b[0m\r\nPS C:\\Users\\TerminalT> ')
+    return session
+  }
+  return invoke<SessionState>('restart_local_session', { sessionId, request })
 }
 
 export async function cancelOperation(operationId: string): Promise<void> {

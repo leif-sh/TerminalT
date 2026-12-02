@@ -2,9 +2,9 @@ use std::{fs, path::PathBuf, sync::Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{assets::atomic_write, error::AppError};
+use crate::{assets::atomic_write, error::AppError, models::SessionBackendKind};
 
-const SCHEMA_VERSION: u16 = 1;
+const SCHEMA_VERSION: u16 = 2;
 const MAX_PANES: usize = 10;
 const MAX_TABS: usize = 64;
 const MAX_RECENTLY_CLOSED: usize = 8;
@@ -17,12 +17,28 @@ pub struct ReconnectPolicy {
     base_delay_seconds: u8,
 }
 
+impl Default for ReconnectPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_attempts: 3,
+            base_delay_seconds: 2,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RestorableSessionRef {
-    connection_id: String,
+    #[serde(default)]
+    backend_type: SessionBackendKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    connection_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_profile_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<String>,
+    #[serde(default)]
     reconnect: ReconnectPolicy,
 }
 
@@ -32,7 +48,11 @@ pub enum PaneNode {
     #[serde(rename = "leaf")]
     Leaf {
         id: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "sessionRef",
+            alias = "session_ref",
+            skip_serializing_if = "Option::is_none"
+        )]
         session_ref: Option<RestorableSessionRef>,
     },
     #[serde(rename = "split")]
@@ -126,33 +146,54 @@ impl WorkspaceStore {
         })?;
         let parsed = serde_json::from_slice::<WorkspaceSnapshot>(&bytes);
         match parsed {
+            Ok(mut snapshot) if snapshot.schema_version == 1 => {
+                snapshot.schema_version = SCHEMA_VERSION;
+                match snapshot.validate() {
+                    Ok(()) => {
+                        let backup = self.path.with_extension("json.v1.bak");
+                        if !backup.exists() {
+                            let _ = atomic_write(&backup, &bytes);
+                        }
+                        if let Ok(migrated) = serde_json::to_vec_pretty(&snapshot) {
+                            let _ = atomic_write(&self.path, &migrated);
+                        }
+                        Ok(WorkspaceLoadResult {
+                            snapshot,
+                            warning_code: None,
+                        })
+                    }
+                    Err(error) => Ok(self.backup_invalid_workspace(&bytes, &error.message)),
+                }
+            }
             Ok(snapshot) if snapshot.validate().is_ok() => Ok(WorkspaceLoadResult {
                 snapshot,
                 warning_code: None,
             }),
-            result => {
-                let error = match result {
-                    Ok(snapshot) => snapshot
-                        .validate()
-                        .err()
-                        .map(|error| error.message)
-                        .unwrap_or_else(|| "unknown workspace validation error".to_owned()),
-                    Err(error) => error.to_string(),
-                };
-                let backup = self.path.with_extension(format!(
-                    "invalid-{}.json",
-                    chrono::Utc::now().format("%Y%m%d%H%M%S")
-                ));
-                let _ = atomic_write(&backup, &bytes);
-                log::warn!(
-                    "WORKSPACE-SCHEMA-INVALID: {error}; backup={}",
-                    backup.display()
-                );
-                Ok(WorkspaceLoadResult {
-                    snapshot: WorkspaceSnapshot::default(),
-                    warning_code: Some("WORKSPACE-SCHEMA-INVALID"),
-                })
+            Ok(snapshot) => {
+                let error = snapshot
+                    .validate()
+                    .err()
+                    .map(|error| error.message)
+                    .unwrap_or_else(|| "unknown workspace validation error".to_owned());
+                Ok(self.backup_invalid_workspace(&bytes, &error))
             }
+            Err(error) => Ok(self.backup_invalid_workspace(&bytes, &error.to_string())),
+        }
+    }
+
+    fn backup_invalid_workspace(&self, bytes: &[u8], error: &str) -> WorkspaceLoadResult {
+        let backup = self.path.with_extension(format!(
+            "invalid-{}.json",
+            chrono::Utc::now().format("%Y%m%d%H%M%S")
+        ));
+        let _ = atomic_write(&backup, bytes);
+        log::warn!(
+            "WORKSPACE-SCHEMA-INVALID: {error}; backup={}",
+            backup.display()
+        );
+        WorkspaceLoadResult {
+            snapshot: WorkspaceSnapshot::default(),
+            warning_code: Some("WORKSPACE-SCHEMA-INVALID"),
         }
     }
 
@@ -229,7 +270,21 @@ fn validate_node<'a>(
                 return Err(invalid("pane id is empty or duplicated"));
             }
             if let Some(reference) = session_ref {
-                if reference.connection_id.is_empty()
+                let valid_identity = match reference.backend_type {
+                    SessionBackendKind::Ssh => {
+                        reference
+                            .connection_id
+                            .as_deref()
+                            .is_some_and(|value| !value.trim().is_empty())
+                            && reference.local_profile_id.is_none()
+                    }
+                    SessionBackendKind::LocalPty => {
+                        reference.local_profile_id.as_deref().is_some_and(|value| {
+                            !value.trim().is_empty() && value.chars().count() <= 128
+                        }) && reference.connection_id.is_none()
+                    }
+                };
+                if !valid_identity
                     || reference
                         .title
                         .as_ref()
@@ -281,10 +336,118 @@ mod tests {
     #[test]
     fn rejects_secret_shaped_unknown_fields() {
         let value = serde_json::json!({
-            "schemaVersion": 1, "tabs": [], "recentlyClosed": [], "password": "secret"
+            "schemaVersion": 2, "tabs": [], "recentlyClosed": [], "password": "secret"
         });
         let snapshot: WorkspaceSnapshot = serde_json::from_value(value).unwrap();
         let serialized = serde_json::to_string(&snapshot).unwrap();
         assert!(!serialized.contains("secret"));
+    }
+
+    #[test]
+    fn migrates_v1_workspace_to_v2_and_preserves_backup() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspace.json");
+        let v1 = serde_json::json!({
+            "schemaVersion": 1,
+            "activeTabId": "tab-1",
+            "tabs": [{
+                "id": "tab-1",
+                "title": "Prod",
+                "activePaneId": "pane-1",
+                "root": {
+                    "type": "leaf",
+                    "id": "pane-1",
+                    "sessionRef": {
+                        "connectionId": "conn-1",
+                        "title": "Prod",
+                        "reconnect": { "enabled": true, "maxAttempts": 3, "baseDelaySeconds": 2 }
+                    }
+                }
+            }],
+            "recentlyClosed": []
+        });
+        fs::write(&path, serde_json::to_vec_pretty(&v1).unwrap()).unwrap();
+
+        let loaded = WorkspaceStore::new(path.clone()).load().unwrap();
+        assert_eq!(loaded.warning_code, None);
+        assert_eq!(loaded.snapshot.schema_version, 2);
+        let PaneNode::Leaf { session_ref, .. } = &loaded.snapshot.tabs[0].root else {
+            panic!("expected leaf");
+        };
+        let reference = session_ref.as_ref().unwrap();
+        assert_eq!(reference.backend_type, SessionBackendKind::Ssh);
+        assert_eq!(reference.connection_id.as_deref(), Some("conn-1"));
+        assert!(path.with_extension("json.v1.bak").exists());
+    }
+
+    #[test]
+    fn validates_mixed_ssh_and_local_pty_workspace_and_rejects_invalid_local_ref() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspace.json");
+        let store = WorkspaceStore::new(path);
+        let mixed: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 2,
+            "activeTabId": "tab-1",
+            "tabs": [{
+                "id": "tab-1",
+                "title": "Mixed",
+                "activePaneId": "pane-local",
+                "root": {
+                    "type": "split",
+                    "id": "split-1",
+                    "direction": "horizontal",
+                    "ratio": 0.5,
+                    "children": [
+                        {
+                            "type": "leaf",
+                            "id": "pane-local",
+                            "sessionRef": {
+                                "backendType": "localPty",
+                                "localProfileId": "detected-pwsh",
+                                "title": "PowerShell 7"
+                            }
+                        },
+                        {
+                            "type": "leaf",
+                            "id": "pane-ssh",
+                            "sessionRef": {
+                                "backendType": "ssh",
+                                "connectionId": "conn-1",
+                                "title": "Prod"
+                            }
+                        }
+                    ]
+                }
+            }],
+            "recentlyClosed": []
+        }))
+        .unwrap();
+        store.save(&mixed).unwrap();
+        let reloaded = store.load().unwrap();
+        assert_eq!(reloaded.warning_code, None);
+        assert_eq!(reloaded.snapshot.tabs.len(), 1);
+
+        let invalid_local: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 2,
+            "tabs": [{
+                "id": "tab-1",
+                "title": "Bad",
+                "activePaneId": "pane-1",
+                "root": {
+                    "type": "leaf",
+                    "id": "pane-1",
+                    "sessionRef": {
+                        "backendType": "localPty",
+                        "connectionId": "conn-1"
+                    }
+                }
+            }],
+            "recentlyClosed": []
+        }))
+        .unwrap();
+        assert_eq!(
+            store.save(&invalid_local).unwrap_err().code,
+            "WORKSPACE-SCHEMA-INVALID"
+        );
     }
 }

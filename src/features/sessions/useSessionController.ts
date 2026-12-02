@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useReducer, useRef } from 'react'
 import type { SessionState, SessionStatusPayload } from '../../domain/session/types'
+import type { StartLocalSessionRequest } from '../../domain/local/types'
 import {
   closeSession as closeRuntimeSession,
   autoReconnectSavedConnection,
@@ -9,6 +10,8 @@ import {
   normalizeCommandError,
   reconnectSavedConnection,
   reconnectSsh,
+  restartLocalSession as restartRuntimeLocalSession,
+  startLocalSession as startRuntimeLocalSession,
   type KeepaliveOptions,
 } from '../../lib/ipc'
 import type { ConnectionDraft, ConnectionRequest, HostKeyApproval } from '../../domain/connection/types'
@@ -17,6 +20,7 @@ import type { TerminalSettings } from '../../domain/terminal/settings'
 export type SessionReconnectSource =
   | { kind: 'saved'; connectionId: string; draft: ConnectionDraft }
   | { kind: 'request'; draft: ConnectionDraft }
+  | { kind: 'local'; profileId?: string; request: StartLocalSessionRequest }
 
 export interface ManagedSession extends SessionState {
   reconnectSource: SessionReconnectSource
@@ -238,6 +242,39 @@ export function useSessionController(settings?: Pick<TerminalSettings, 'autoReco
     }
   }, [])
 
+  const startLocalSession = useCallback(async (request: StartLocalSessionRequest) => {
+    dispatch({ type: 'create-started' })
+    try {
+      const session = await startRuntimeLocalSession(request)
+      const managed: ManagedSession = {
+        ...session,
+        backend: session.backend ?? 'localPty',
+        reconnectSource: { kind: 'local', profileId: request.profileId, request },
+        reconnectGeneration: 0,
+        reconnecting: false,
+      }
+      dispatch({ type: 'created', session: managed })
+      return managed
+    } catch (error) {
+      dispatch({ type: 'create-failed', message: normalizeCommandError(error).message })
+      throw error
+    }
+  }, [])
+
+  const restartLocalSession = useCallback(async (sessionId: string, request: StartLocalSessionRequest) => {
+    const timer = reconnectTimers.current.get(sessionId)
+    if (timer) window.clearTimeout(timer)
+    reconnectTimers.current.delete(sessionId)
+    dispatch({ type: 'reconnect-started', sessionId })
+    try {
+      const session = await restartRuntimeLocalSession(sessionId, request)
+      dispatch({ type: 'reconnected', sessionId, session: { ...session, backend: session.backend ?? 'localPty' } })
+    } catch (error) {
+      dispatch({ type: 'reconnect-failed', sessionId, message: normalizeCommandError(error).message })
+      throw error
+    }
+  }, [])
+
   const closeSession = useCallback(async (sessionId: string) => {
     const timer = reconnectTimers.current.get(sessionId)
     if (timer) window.clearTimeout(timer)
@@ -373,6 +410,8 @@ export function useSessionController(settings?: Pick<TerminalSettings, 'autoReco
     ...state,
     startSession,
     startSavedSession,
+    startLocalSession,
+    restartLocalSession,
     reconnectSession,
     reconnectSavedSession,
     closeSession,

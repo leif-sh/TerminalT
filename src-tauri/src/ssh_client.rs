@@ -442,6 +442,7 @@ async fn start_session_with_id(
         title,
         status: SessionStatus::Connected,
         started_at: chrono::Utc::now().to_rfc3339(),
+        backend: crate::models::SessionBackendKind::Ssh,
     })
 }
 

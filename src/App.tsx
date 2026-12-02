@@ -12,13 +12,15 @@ import type { PaletteItem } from './features/command-palette/search'
 import { ConnectionDialog } from './features/connections/ConnectionDialog'
 import { TunnelsView } from './features/tunnels/TunnelsView'
 import { UpdateSettings, UpdateStartupCheck } from './features/updates/UpdateSettings'
+import { LocalProfilesSettings } from './features/local/LocalProfilesSettings'
 import type { ConnectionAssetSnapshot, ConnectionDraft, ConnectionProfile, ConnectionRequest, HostKeyApproval, SaveConnectionRequest } from './domain/connection/types'
 import { ENVIRONMENT_TAG_META, draftFromProfile, filterConnections, initialConnectionDraft, parseQuickTarget, toReconnectDraft } from './domain/connection/types'
+import { formatShellKindBadge, resolveDefaultLocalTarget, type DetectedLocalShell, type LocalProfileSnapshot } from './domain/local/types'
 import { renderQuickCommand, type QuickCommandSnapshot } from './domain/operations/types'
 import {
   clearDiagnostics, clearHostKeys, clearRecentTargets, copyConnectionProfile, deleteConnectionGroup, deleteConnectionProfile,
-  deleteHostKey, diagnosticsPath, exportConnectionAssets, exportDiagnostics, healthCheck, importConnectionAssets,
-  listConnectionAssets, listHostKeys, loadQuickCommands, loadSettings, normalizeCommandError, recordRecentTarget,
+  deleteHostKey, detectLocalShells, diagnosticsPath, exportConnectionAssets, exportDiagnostics, healthCheck, importConnectionAssets,
+  listConnectionAssets, listHostKeys, listLocalProfiles, loadQuickCommands, loadSettings, normalizeCommandError, recordRecentTarget,
   saveConnectionGroup, saveConnectionProfile, saveSettings, type HealthResponse,
   saveWindowState, writeSession,
 } from './lib/ipc'
@@ -49,12 +51,16 @@ function App() {
   const [operationsOpen, setOperationsOpen] = useState(false)
   const [sftpToggleSignal, setSftpToggleSignal] = useState(0)
   const [quickCommands, setQuickCommands] = useState<QuickCommandSnapshot>({ schemaVersion: 1, groups: [], commands: [] })
-  const [settingsSectionRequest, setSettingsSectionRequest] = useState<'general' | 'terminal' | 'shortcuts' | 'security' | 'updates' | 'logs'>()
+  const [detectedLocalShells, setDetectedLocalShells] = useState<DetectedLocalShell[]>([])
+  const [localProfiles, setLocalProfiles] = useState<LocalProfileSnapshot>({ schemaVersion: 1, profiles: [] })
+  const [settingsSectionRequest, setSettingsSectionRequest] = useState<'general' | 'terminal' | 'local' | 'shortcuts' | 'security' | 'updates' | 'logs'>()
   const {
     sessions,
     error,
     startSession,
     startSavedSession,
+    startLocalSession,
+    restartLocalSession,
     reconnectSession,
     reconnectSavedSession,
     closeSession,
@@ -128,12 +134,22 @@ function App() {
     return () => { disposed = true; window.clearTimeout(timer); unlisteners.forEach((dispose) => dispose()) }
   }, [])
 
+  const refreshDetectedShells = useCallback(async () => {
+    try {
+      setDetectedLocalShells(await detectLocalShells())
+    } catch {
+      // keep previous shell list if probe fails
+    }
+  }, [])
+
   useEffect(() => { void refreshAssets() }, [])
 
   useEffect(() => {
     void loadSettings().then((value) => setTerminalSettings(normalizeTerminalSettings(value))).catch((cause) => setSettingsError(normalizeCommandError(cause).message))
     void loadQuickCommands().then(setQuickCommands).catch(() => undefined)
-  }, [])
+    void refreshDetectedShells()
+    void listLocalProfiles().then(setLocalProfiles).catch(() => undefined)
+  }, [refreshDetectedShells])
 
   useEffect(() => {
     if (commandPaletteOpen) {
@@ -148,6 +164,35 @@ function App() {
     catch (cause) { setTerminalSettings(previous); setSettingsError(normalizeCommandError(cause).message) }
   }
 
+  const openLocalSession = useCallback(async (profileId?: string, title?: string) => {
+    try {
+      const target = profileId
+        ? undefined
+        : resolveDefaultLocalTarget(detectedLocalShells, localProfiles)
+      const effectiveProfileId = profileId ?? target?.id
+      const effectiveTitle = title ?? target?.name
+      const session = await startLocalSession({
+        profileId: effectiveProfileId,
+        title: effectiveTitle,
+        columns: 100,
+        rows: 30,
+      })
+      const reference: RestorableSessionRef | undefined = effectiveProfileId
+        ? {
+            backendType: 'localPty',
+            localProfileId: effectiveProfileId,
+            title: session.title,
+            reconnect: { enabled: false, maxAttempts: 3, baseDelaySeconds: 2 },
+          }
+        : undefined
+      setView('connections')
+      workspace.attachSession(session, reference)
+    } catch (cause) {
+      const cmdErr = normalizeCommandError(cause)
+      void dialog.alert({ title: '无法启动本地终端', message: `${cmdErr.message} (${cmdErr.code})` })
+    }
+  }, [detectedLocalShells, dialog, localProfiles, startLocalSession, workspace])
+
   const requestClosePane = useCallback(async (tabId: string, paneId: string) => {
     const sessionId = workspace.runtime.sessionsByPane[paneId]
     if (sessionId) {
@@ -155,7 +200,9 @@ function App() {
       if (session && terminalSettings.confirmCloseSession && session.status === 'connected') {
         const confirmed = await dialog.confirm({
           title: `关闭“${session.title}”窗格`,
-          message: '当前窗格存在活动 SSH 会话，关闭后将断开远端连接。',
+          message: session.backend === 'localPty'
+            ? '当前窗格存在运行中的本地终端，关闭后将终止对应 Shell 进程树。'
+            : '当前窗格存在活动 SSH 会话，关闭后将断开远端连接。',
           confirmLabel: '关闭窗格',
           danger: true,
         })
@@ -176,7 +223,7 @@ function App() {
     if (terminalSettings.confirmCloseSession && connected.length > 0) {
       const confirmed = await dialog.confirm({
         title: `关闭“${tab.title}”标签`,
-        message: `该标签内包含 ${connected.length} 个活动会话，关闭后将全部断开。`,
+        message: `该标签内包含 ${connected.length} 个活动会话，关闭后将全部终止/断开。`,
         confirmLabel: '关闭标签',
         danger: true,
       })
@@ -189,13 +236,10 @@ function App() {
   const splitWorkspace = useCallback((direction: 'horizontal' | 'vertical') => {
     try {
       workspace.splitActivePane(direction)
-      setQuickSource(undefined)
-      setDialogDraft({ ...initialConnectionDraft, timeoutSeconds: terminalSettings.connectionTimeoutSeconds })
-      setConnectionDialogOpen(true)
     } catch (cause) {
       void dialog.alert({ title: '无法拆分窗格', message: normalizeCommandError(cause).message })
     }
-  }, [dialog, terminalSettings.connectionTimeoutSeconds, workspace])
+  }, [dialog, workspace])
 
   useWorkspaceShortcuts({
     enabled: view === 'connections',
@@ -241,6 +285,37 @@ function App() {
           setView('connections')
           workspace.activateTab(tab.id)
         },
+      })
+    }
+    const defaultLocal = resolveDefaultLocalTarget(detectedLocalShells, localProfiles)
+    items.push({
+      id: 'local:default',
+      kind: 'local',
+      title: '打开默认本地终端',
+      subtitle: defaultLocal ? `${defaultLocal.name} (${formatShellKindBadge(defaultLocal.shellKind)})` : '自动选择本机 Shell',
+      keywords: 'local terminal shell conpty powershell cmd bash wsl',
+      run: () => { void openLocalSession() },
+    })
+    for (const shell of detectedLocalShells) {
+      items.push({
+        id: `local:detected:${shell.id}`,
+        kind: 'local',
+        title: `本地 · ${shell.name}`,
+        subtitle: shell.executable,
+        badge: formatShellKindBadge(shell.shellKind),
+        keywords: `local pty ${shell.shellKind} ${shell.name}`,
+        run: () => { void openLocalSession(shell.id, shell.name) },
+      })
+    }
+    for (const profile of localProfiles.profiles) {
+      items.push({
+        id: `local:profile:${profile.id}`,
+        kind: 'local',
+        title: `本地配置 · ${profile.name}`,
+        subtitle: profile.workingDirectory ? `${profile.executable} · ${profile.workingDirectory}` : profile.executable,
+        badge: formatShellKindBadge(profile.shellKind),
+        keywords: `local profile ${profile.shellKind} ${profile.name}`,
+        run: () => { void openLocalSession(profile.id, profile.name) },
       })
     }
     for (const profile of assets?.connections ?? []) {
@@ -345,6 +420,13 @@ function App() {
         run: () => { setChromeDrawerOpen(false); setSettingsSectionRequest('shortcuts'); setView('settings') },
       },
       {
+        id: 'action:nav-local',
+        kind: 'action',
+        title: '打开本地终端与 Shell 配置',
+        keywords: 'local pty shell powershell cmd wsl profiles',
+        run: () => { setChromeDrawerOpen(false); setSettingsSectionRequest('local'); setView('settings') },
+      },
+      {
         id: 'action:nav-settings',
         kind: 'action',
         title: '打开终端与偏好设置',
@@ -353,7 +435,7 @@ function App() {
       },
     )
     return items
-  }, [activeWorkspaceSession, assets?.connections, quickCommands.commands, splitWorkspace, terminalSettings.connectionTimeoutSeconds, terminalSettings.shortcuts, workspace])
+  }, [activeWorkspaceSession, assets?.connections, detectedLocalShells, localProfiles, openLocalSession, quickCommands.commands, splitWorkspace, terminalSettings.connectionTimeoutSeconds, terminalSettings.shortcuts, workspace])
 
   const reconnectTarget = sessions.find((session) => session.id === reconnectSessionId)
   const closeConnectionDialog = () => {
@@ -366,6 +448,13 @@ function App() {
   const openReconnect = (sessionId: string) => {
     const session = sessions.find((candidate) => candidate.id === sessionId)
     if (!session || session.reconnecting) return
+    if (session.reconnectSource.kind === 'local') {
+      void restartLocalSession(sessionId, session.reconnectSource.request).catch((cause) => {
+        const cmdErr = normalizeCommandError(cause)
+        void dialog.alert({ title: '无法重启本地终端', message: `${cmdErr.message} (${cmdErr.code})` })
+      })
+      return
+    }
     cancelAutoReconnect(sessionId)
     setQuickSource(undefined)
     setReconnectSessionId(sessionId)
@@ -429,10 +518,14 @@ function App() {
           <>
             <ConnectionsPanel
               assets={assets}
+              detectedLocalShells={detectedLocalShells}
+              localProfiles={localProfiles}
               activeSessionTitles={new Set(sessions.map((session) => session.title))}
               commandPaletteShortcut={terminalSettings.shortcuts.commandPalette}
               error={assetError}
               onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+              onOpenLocalSession={(profileId, title) => { void openLocalSession(profileId, title) }}
+              onManageLocalProfiles={() => { setChromeDrawerOpen(false); setSettingsSectionRequest('local'); setView('settings') }}
               onNewConnection={() => { setQuickSource(undefined); setDialogDraft({ ...initialConnectionDraft, timeoutSeconds: terminalSettings.connectionTimeoutSeconds }); setConnectionDialogOpen(true) }}
               onOpenConnection={(profile) => { setQuickSource(undefined); setDialogDraft(draftFromProfile(profile)); setConnectionDialogOpen(true) }}
               onConnectConnection={(profile) => { setQuickSource(undefined); setDialogDraft(draftFromProfile(profile)); setAutoConnectSaved(true); setConnectionDialogOpen(true) }}
@@ -457,6 +550,8 @@ function App() {
               sessionsByPane={workspace.runtime.sessionsByPane}
               sessions={sessions}
               assets={assets}
+              detectedLocalShells={detectedLocalShells}
+              localProfiles={localProfiles}
               recentlyClosedCount={workspace.snapshot.recentlyClosed.length}
               settings={terminalSettings}
               error={error ?? workspace.error}
@@ -466,6 +561,7 @@ function App() {
               onToggleOperations={() => setOperationsOpen((value) => !value)}
               onCloseOperations={() => setOperationsOpen(false)}
               onNewConnection={() => { setQuickSource(undefined); setDialogDraft({ ...initialConnectionDraft, timeoutSeconds: terminalSettings.connectionTimeoutSeconds }); setConnectionDialogOpen(true) }}
+              onStartLocalSession={(profileId, title) => { void openLocalSession(profileId, title) }}
               onActivateTab={workspace.activateTab}
               onActivatePane={workspace.activatePane}
               onSplit={splitWorkspace}
@@ -474,11 +570,21 @@ function App() {
               onResizeSplit={workspace.resizeSplit}
               onReorderTab={workspace.reorderTab}
               onRestorePane={(tabId, paneId, reference) => {
+                workspace.activatePane(tabId, paneId)
+                if (reference.backendType === 'localPty') {
+                  void openLocalSession(reference.localProfileId, reference.title)
+                  return
+                }
                 const profile = assets?.connections.find((candidate) => candidate.id === reference.connectionId)
                 if (!profile) return
-                workspace.activatePane(tabId, paneId); setQuickSource(undefined); setDialogDraft(draftFromProfile(profile)); setConnectionDialogOpen(true)
+                setQuickSource(undefined); setDialogDraft(draftFromProfile(profile)); setConnectionDialogOpen(true)
               }}
               onDuplicateConnection={(reference) => {
+                if (reference.backendType === 'localPty') {
+                  workspace.createTab(reference.title ?? '本地终端', reference)
+                  void openLocalSession(reference.localProfileId, reference.title)
+                  return
+                }
                 const profile = assets?.connections.find((candidate) => candidate.id === reference.connectionId)
                 if (!profile) return
                 workspace.createTab(reference.title ?? profile.name, reference); setQuickSource(undefined); setDialogDraft(draftFromProfile(profile)); setConnectionDialogOpen(true)
@@ -493,7 +599,21 @@ function App() {
         ) : view === 'tunnels' ? (
           <TunnelsView assets={assets} sessions={sessions} onAssetsChanged={refreshAssets} />
         ) : (
-          <SettingsView currentVersion={health?.appVersion ?? '—'} settings={terminalSettings} assets={assets} error={settingsError} requestedSection={settingsSectionRequest} onSectionHandled={() => setSettingsSectionRequest(undefined)} onAssetsChanged={refreshAssets} onChange={(value) => void updateSettings(value)} />
+          <SettingsView
+            currentVersion={health?.appVersion ?? '—'}
+            settings={terminalSettings}
+            assets={assets}
+            detectedLocalShells={detectedLocalShells}
+            localProfiles={localProfiles}
+            error={settingsError}
+            requestedSection={settingsSectionRequest}
+            onSectionHandled={() => setSettingsSectionRequest(undefined)}
+            onAssetsChanged={refreshAssets}
+            onRefreshLocalShells={refreshDetectedShells}
+            onLocalProfilesChanged={setLocalProfiles}
+            onOpenLocalSession={(profileId, title) => { void openLocalSession(profileId, title) }}
+            onChange={(value) => void updateSettings(value)}
+          />
         )}
       </section>
       <ConnectionDialog
@@ -577,10 +697,14 @@ function App() {
 
 interface ConnectionsPanelProps {
   assets?: ConnectionAssetSnapshot
+  detectedLocalShells: DetectedLocalShell[]
+  localProfiles: LocalProfileSnapshot
   activeSessionTitles: Set<string>
   commandPaletteShortcut: string
   error?: string
   onOpenCommandPalette: () => void
+  onOpenLocalSession: (profileId?: string, title?: string) => void
+  onManageLocalProfiles: () => void
   onNewConnection: () => void
   onOpenConnection: (profile: ConnectionProfile) => void
   onConnectConnection: (profile: ConnectionProfile) => void
@@ -592,7 +716,7 @@ interface ConnectionsPanelProps {
   onDeleteGroup: (id: string, name: string) => Promise<void>
 }
 
-function ConnectionsPanel({ assets, activeSessionTitles, commandPaletteShortcut, error, onOpenCommandPalette, onNewConnection, onOpenConnection, onConnectConnection, onQuickConnection, onCopy, onDelete, onCreateGroup, onRenameGroup, onDeleteGroup }: ConnectionsPanelProps) {
+function ConnectionsPanel({ assets, detectedLocalShells, localProfiles, activeSessionTitles, commandPaletteShortcut, error, onOpenCommandPalette, onOpenLocalSession, onManageLocalProfiles, onNewConnection, onOpenConnection, onConnectConnection, onQuickConnection, onCopy, onDelete, onCreateGroup, onRenameGroup, onDeleteGroup }: ConnectionsPanelProps) {
   const dialog = useDialog()
   const [query, setQuery] = useState('')
   const [quickTarget, setQuickTarget] = useState('')
@@ -628,6 +752,33 @@ function ConnectionsPanel({ assets, activeSessionTitles, commandPaletteShortcut,
           <kbd>{commandPaletteShortcut}</kbd>
         </button>
       </label>
+
+      <section className="local-quick-panel" aria-label="本地终端快捷入口">
+        <div className="local-quick-head">
+          <span><Icon name="terminal" />本地终端</span>
+          <button type="button" onClick={onManageLocalProfiles}>配置</button>
+        </div>
+        <button className="local-default-button" type="button" onClick={() => onOpenLocalSession()}>
+          打开默认本地 Shell
+          <small>{resolveDefaultLocalTarget(detectedLocalShells, localProfiles)?.name ?? '自动探测'}</small>
+        </button>
+        {(detectedLocalShells.length > 0 || localProfiles.profiles.length > 0) && (
+          <div className="local-quick-chips">
+            {detectedLocalShells.slice(0, 4).map((shell) => (
+              <button key={shell.id} type="button" onClick={() => onOpenLocalSession(shell.id, shell.name)} title={shell.executable}>
+                <span>{formatShellKindBadge(shell.shellKind)}</span>
+                {shell.name}
+              </button>
+            ))}
+            {localProfiles.profiles.slice(0, 2).map((profile) => (
+              <button key={profile.id} type="button" onClick={() => onOpenLocalSession(profile.id, profile.name)} title={profile.executable}>
+                <span>{formatShellKindBadge(profile.shellKind)}</span>
+                {profile.name}
+              </button>
+            ))}
+          </div>
+        )}
+      </section>
 
       {error && <div className="inline-error" role="alert">{error}</div>}
       <div className="group-create">
@@ -674,9 +825,9 @@ function ConnectionsPanel({ assets, activeSessionTitles, commandPaletteShortcut,
   )
 }
 
-type SettingsSection = 'general' | 'terminal' | 'shortcuts' | 'security' | 'updates' | 'logs'
+type SettingsSection = 'general' | 'terminal' | 'local' | 'shortcuts' | 'security' | 'updates' | 'logs'
 
-function SettingsView({ currentVersion, settings, assets, error, requestedSection, onSectionHandled, onChange, onAssetsChanged }: { currentVersion: string; settings: TerminalSettings; assets?: ConnectionAssetSnapshot; error?: string; requestedSection?: SettingsSection; onSectionHandled?: () => void; onChange: (settings: TerminalSettings) => void; onAssetsChanged: () => Promise<void> }) {
+function SettingsView({ currentVersion, settings, assets, detectedLocalShells, localProfiles, error, requestedSection, onSectionHandled, onChange, onAssetsChanged, onRefreshLocalShells, onLocalProfilesChanged, onOpenLocalSession }: { currentVersion: string; settings: TerminalSettings; assets?: ConnectionAssetSnapshot; detectedLocalShells: DetectedLocalShell[]; localProfiles: LocalProfileSnapshot; error?: string; requestedSection?: SettingsSection; onSectionHandled?: () => void; onChange: (settings: TerminalSettings) => void; onAssetsChanged: () => Promise<void>; onRefreshLocalShells: () => Promise<void>; onLocalProfilesChanged: (snapshot: LocalProfileSnapshot) => void; onOpenLocalSession: (profileId?: string, title?: string) => void }) {
   const dialog = useDialog()
   const [section, setSection] = useState<SettingsSection>('terminal')
   const [hostKeys, setHostKeys] = useState<Awaited<ReturnType<typeof listHostKeys>>>([])
@@ -743,6 +894,7 @@ function SettingsView({ currentVersion, settings, assets, error, requestedSectio
         </header>
         <button className={section === 'general' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('general')}><Icon name="settings" />通用与连接</button>
         <button className={section === 'terminal' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('terminal')}><Icon name="terminal" />{t('terminalSettings')}</button>
+        <button className={section === 'local' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('local')}><Icon name="terminal" />本地终端</button>
         <button className={section === 'shortcuts' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('shortcuts')}><Icon name="key" />快捷键</button>
         <button className={section === 'security' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('security')}><Icon name="shield" />安全与数据</button>
         <button className={section === 'updates' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('updates')}><Icon name="server" />安全更新</button>
@@ -786,6 +938,15 @@ function SettingsView({ currentVersion, settings, assets, error, requestedSectio
           </div>
         </div>
         </>}
+        {section === 'local' && (
+          <LocalProfilesSettings
+            detectedShells={detectedLocalShells}
+            snapshot={localProfiles}
+            onRefreshShells={onRefreshLocalShells}
+            onSnapshotChanged={onLocalProfilesChanged}
+            onOpenLocalSession={onOpenLocalSession}
+          />
+        )}
         {section === 'shortcuts' && <>
         <header>
           <span className="eyebrow">KEYBINDINGS</span>

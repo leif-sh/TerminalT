@@ -8,6 +8,14 @@ pub struct HealthResponse {
     pub app_version: &'static str,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionBackendKind {
+    #[default]
+    Ssh,
+    LocalPty,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionState {
@@ -15,6 +23,83 @@ pub struct SessionState {
     pub title: String,
     pub status: SessionStatus,
     pub started_at: String,
+    pub backend: SessionBackendKind,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum LocalShellKind {
+    Pwsh,
+    Powershell,
+    Cmd,
+    GitBash,
+    Wsl,
+    Custom,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalEnvEntry {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedLocalShell {
+    pub id: String,
+    pub name: String,
+    pub shell_kind: LocalShellKind,
+    pub executable: String,
+    pub args: Vec<String>,
+    pub available: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalTerminalProfile {
+    pub id: String,
+    pub name: String,
+    pub shell_kind: LocalShellKind,
+    pub executable: String,
+    pub args: Vec<String>,
+    pub working_directory: Option<String>,
+    pub env: Vec<LocalEnvEntry>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalProfileSnapshot {
+    pub schema_version: u16,
+    pub default_profile_id: Option<String>,
+    pub profiles: Vec<LocalTerminalProfile>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveLocalProfileRequest {
+    pub id: Option<String>,
+    pub name: String,
+    pub shell_kind: LocalShellKind,
+    pub executable: String,
+    pub args: Vec<String>,
+    pub working_directory: Option<String>,
+    pub env: Vec<LocalEnvEntry>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartLocalSessionRequest {
+    pub profile_id: Option<String>,
+    pub title: Option<String>,
+    pub executable: Option<String>,
+    pub args: Option<Vec<String>>,
+    pub working_directory: Option<String>,
+    pub env: Option<Vec<LocalEnvEntry>>,
+    pub columns: u16,
+    pub rows: u16,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]

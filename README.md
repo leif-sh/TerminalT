@@ -2,7 +2,7 @@
 
 TerminalT 是一个本地优先的 Windows 桌面 SSH 客户端，基于 Tauri 2、React 19、TypeScript 和 Rust 开发。
 
-当前已完成阶段 0～13。应用支持安全 SSH 连接、多标签与分屏工作区、WebGL/Unicode11 终端、可配置快捷键与全局命令面板（`Ctrl+K`）、SFTP 文件传输与远程文本编辑、代理/多跳/SSH 隧道、快速命令与基础监控、密码/私钥/Keyboard-Interactive/Windows OpenSSH Agent 认证、统一设置、版本化导入导出、脱敏诊断日志及签名自动更新。
+当前已完成阶段 0～14。应用支持安全 SSH 连接与本地 ConPTY 终端（PowerShell / CMD / Git Bash / WSL 探测、混排分屏与自定义配置）、多标签与分屏工作区、WebGL/Unicode11 终端、可配置快捷键与全局命令面板（`Ctrl+K`）、SFTP 文件传输与远程文本编辑、代理/多跳/SSH 隧道、快速命令与基础监控、密码/私钥/Keyboard-Interactive/Windows OpenSSH Agent 认证、统一设置、版本化导入导出、脱敏诊断日志及签名自动更新。
 
 ## 本地开发
 
@@ -53,3 +53,5 @@ npm run release:audit
 - [控制台工具演进规划（阶段 13～18）](./docs/CONSOLE_TOOL_EVOLUTION_PLAN.md)
 - [阶段 13 开发文档](./docs/development-stages/STAGE_13_TERMINAL_EXPERIENCE_AND_SHORTCUTS.md)
 - [阶段 13 架构说明](./docs/architecture/STAGE_13_TERMINAL_EXPERIENCE_AND_SHORTCUTS.md)
+- [阶段 14 开发文档](./docs/development-stages/STAGE_14_LOCAL_TERMINAL_CONPTY.md)
+- [阶段 14 架构说明](./docs/architecture/STAGE_14_LOCAL_TERMINAL_CONPTY.md)

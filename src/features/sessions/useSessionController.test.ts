@@ -74,4 +74,30 @@ describe('session reconnect state', () => {
     expect(scheduled.sessions[0]).toMatchObject({ autoReconnectAttempt: 2, autoReconnectCode: 'NETWORK-DISCONNECTED' })
     expect(scheduled.sessions[1]).toEqual(second)
   })
+
+  it('tracks local pty sessions and preserves local backend on restart', () => {
+    const localSession: ManagedSession = {
+      id: 'local-1',
+      title: 'PowerShell 7',
+      status: 'connected',
+      startedAt: '2026-12-02T00:00:00.000Z',
+      backend: 'localPty',
+      reconnectSource: {
+        kind: 'local',
+        profileId: 'detected-pwsh',
+        request: { profileId: 'detected-pwsh', columns: 80, rows: 24 },
+      },
+      reconnectGeneration: 0,
+      reconnecting: false,
+    }
+    const created = sessionReducer(initialSessionControllerState, { type: 'created', session: localSession })
+    const restarting = sessionReducer(created, { type: 'reconnect-started', sessionId: 'local-1' })
+    expect(restarting.sessions[0]).toMatchObject({ backend: 'localPty', status: 'connecting', reconnectGeneration: 1 })
+    const restarted = sessionReducer(restarting, {
+      type: 'reconnected',
+      sessionId: 'local-1',
+      session: { id: 'local-1', title: 'PowerShell 7', status: 'connected', startedAt: '2026-12-02T00:01:00.000Z', backend: 'localPty' },
+    })
+    expect(restarted.sessions[0]).toMatchObject({ backend: 'localPty', status: 'connected', reconnectGeneration: 1, reconnecting: false })
+  })
 })

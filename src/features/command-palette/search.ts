@@ -1,6 +1,6 @@
 import type { EnvironmentTag } from '../../domain/connection/types'
 
-export type PaletteItemKind = 'connection' | 'tab' | 'command' | 'action'
+export type PaletteItemKind = 'connection' | 'local' | 'tab' | 'command' | 'action'
 
 export interface PaletteItem {
   id: string
@@ -16,6 +16,7 @@ export interface PaletteItem {
 
 export const PALETTE_KIND_LABEL: Record<PaletteItemKind, string> = {
   tab: '活动标签',
+  local: '本地终端',
   connection: '连接资产',
   command: '快速命令',
   action: '工作区操作',

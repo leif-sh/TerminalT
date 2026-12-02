@@ -26,7 +26,8 @@ export function TunnelsView({ assets, sessions, onAssetsChanged }: Props) {
   const [error, setError] = useState<string>()
   const profiles = assets?.tunnels ?? []
   const selected = profiles.find((profile) => profile.id === selectedId)
-  const connectedSessions = sessions.filter((session) => session.status === 'connected')
+  const connectedSessions = sessions.filter((session) => session.status === 'connected' && session.backend !== 'localPty')
+  const hasLocalSessions = sessions.some((session) => session.status === 'connected' && session.backend === 'localPty')
 
   useEffect(() => {
     void listRuntimeTunnels().then(setRuntime).catch((cause) => setError(normalizeCommandError(cause).message))
@@ -114,7 +115,7 @@ export function TunnelsView({ assets, sessions, onAssetsChanged }: Props) {
           <div><span>活动连接</span><strong>{active?.activeConnections ?? 0}</strong></div>
           <div><span>上行 / 下行</span><strong>{formatBytes(active?.bytesUp ?? 0)} / {formatBytes(active?.bytesDown ?? 0)}</strong></div>
         </div>
-        <div className="tunnel-session-row"><label>复用 SSH 会话<select value={sessionId} onChange={(event) => setSessionId(event.target.value)}><option value="">请选择已连接会话</option>{connectedSessions.map((session) => <option key={session.id} value={session.id}>{session.title}</option>)}</select></label></div>
+        <div className="tunnel-session-row"><label>复用 SSH 会话<select value={sessionId} onChange={(event) => setSessionId(event.target.value)}><option value="">请选择已连接会话</option>{connectedSessions.map((session) => <option key={session.id} value={session.id}>{session.title}</option>)}</select></label>{hasLocalSessions && <small className="tunnel-local-note">本地终端会话不可用于 SSH 端口转发，已自动过滤。</small>}</div>
         {active?.lastError && <div className="tunnel-last-error"><strong>最近错误</strong><span>{active.lastError}</span></div>}
         <div className="tunnel-actions"><button onClick={() => openEditor(selected)}>编辑规则</button><button onClick={() => void copy()}>复制规则</button>{active ? <button className="danger" onClick={() => void stop()}>停止隧道</button> : <button className="primary-button" disabled={!sessionId} onClick={() => void run()}>启动隧道</button>}<button className="danger" onClick={() => void remove()}>删除</button></div>
       </> : <div className="empty-workspace"><h2>选择一个隧道规则</h2><p>运行态端口、连接数和流量会在这里实时展示。</p></div>}

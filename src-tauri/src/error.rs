@@ -180,6 +180,25 @@ impl AppError {
         Self::new(code, "operations", message, Some(details.into()), retryable)
     }
 
+    pub fn local_pty(
+        code: &'static str,
+        message: impl Into<String>,
+        details: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        Self::new(code, "local-pty", message, Some(details.into()), retryable)
+    }
+
+    pub fn local_pty_unsupported() -> Self {
+        Self::new(
+            "LOCAL-PTY-UNSUPPORTED",
+            "local-pty",
+            "本地终端会话不支持 SFTP、远程监控或 SSH 隧道",
+            Some("SSH-only operation was requested on a local PTY session".to_owned()),
+            false,
+        )
+    }
+
     fn new(
         code: &'static str,
         category: &'static str,

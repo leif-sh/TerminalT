@@ -1,4 +1,6 @@
-export const WORKSPACE_SCHEMA_VERSION = 1
+import type { SessionBackendKind } from '../session/types'
+
+export const WORKSPACE_SCHEMA_VERSION = 2
 export const MAX_WORKSPACE_PANES = 10
 export const MAX_RECENTLY_CLOSED_TABS = 8
 export const MIN_SPLIT_RATIO = 0.2
@@ -13,7 +15,9 @@ export interface ReconnectPolicy {
 }
 
 export interface RestorableSessionRef {
-  connectionId: string
+  backendType?: SessionBackendKind
+  connectionId?: string
+  localProfileId?: string
   title?: string
   reconnect: ReconnectPolicy
 }
@@ -130,7 +134,7 @@ export function resizeSplit(root: PaneNode, splitId: string, ratio: number): Pan
 export function sanitizeWorkspace(value: unknown): WorkspaceSnapshot {
   if (!value || typeof value !== 'object') return emptyWorkspace()
   const input = value as Partial<WorkspaceSnapshot>
-  if (input.schemaVersion !== WORKSPACE_SCHEMA_VERSION || !Array.isArray(input.tabs)) return emptyWorkspace()
+  if ((input.schemaVersion !== 1 && input.schemaVersion !== WORKSPACE_SCHEMA_VERSION) || !Array.isArray(input.tabs)) return emptyWorkspace()
   const tabs = input.tabs.map(sanitizeTab).filter((tab): tab is WorkspaceTab => Boolean(tab))
   const recentlyClosed = Array.isArray(input.recentlyClosed)
     ? input.recentlyClosed.map(sanitizeTab).filter((tab): tab is WorkspaceTab => Boolean(tab)).slice(0, MAX_RECENTLY_CLOSED_TABS)
@@ -181,15 +185,27 @@ function sanitizeNode(value: unknown, depth: number): PaneNode | undefined {
 function sanitizeReference(value: unknown): RestorableSessionRef | undefined {
   if (!value || typeof value !== 'object') return undefined
   const input = value as Partial<RestorableSessionRef>
+  const reconnect: ReconnectPolicy = {
+    enabled: input.reconnect?.enabled === true,
+    maxAttempts: clampInteger(input.reconnect?.maxAttempts, 1, 10, 3),
+    baseDelaySeconds: clampInteger(input.reconnect?.baseDelaySeconds, 1, 30, 2),
+  }
+  const title = typeof input.title === 'string' ? input.title.slice(0, 128) : undefined
+  if (input.backendType === 'localPty') {
+    if (typeof input.localProfileId !== 'string' || !input.localProfileId.trim()) return undefined
+    return {
+      backendType: 'localPty',
+      localProfileId: input.localProfileId.trim().slice(0, 128),
+      ...(title ? { title } : {}),
+      reconnect,
+    }
+  }
   if (typeof input.connectionId !== 'string' || !input.connectionId.trim()) return undefined
   return {
+    backendType: 'ssh',
     connectionId: input.connectionId,
-    title: typeof input.title === 'string' ? input.title.slice(0, 128) : undefined,
-    reconnect: {
-      enabled: input.reconnect?.enabled === true,
-      maxAttempts: clampInteger(input.reconnect?.maxAttempts, 1, 10, 3),
-      baseDelaySeconds: clampInteger(input.reconnect?.baseDelaySeconds, 1, 30, 2),
-    },
+    ...(title ? { title } : {}),
+    reconnect,
   }
 }
 

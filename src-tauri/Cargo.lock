@@ -4916,7 +4916,7 @@ dependencies = [
 
 [[package]]
 name = "terminalt"
-version = "0.1.0-20"
+version = "0.1.0-21"
 dependencies = [
  "chrono",
  "log",

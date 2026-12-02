@@ -1,3 +1,5 @@
+export type SessionBackendKind = 'ssh' | 'localPty'
+
 export type SessionStatus =
   | 'connecting'
   | 'host-key-check'
@@ -11,6 +13,7 @@ export interface SessionState {
   title: string
   status: SessionStatus
   startedAt: string
+  backend?: SessionBackendKind
   lastError?: string
   disconnectReason?: string
   reconnectGeneration?: number
@@ -18,6 +21,10 @@ export interface SessionState {
   autoReconnectAttempt?: number
   autoReconnectAt?: string
   autoReconnectCode?: string
+}
+
+export function isLocalSession(session?: Pick<SessionState, 'backend'>): boolean {
+  return session?.backend === 'localPty'
 }
 
 export interface SessionOutputPayload {
