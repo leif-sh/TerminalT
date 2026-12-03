@@ -36,12 +36,11 @@ use crate::{
     models::{
         AgentIdentityInfo, AuthType, AuthenticationPromptField, AuthenticationPromptPayload,
         ConnectionProgressPayload, ConnectionRequest, ConnectionTestResult, DeployPublicKeyResult,
-        HostKeyApproval, HostKeyInspection, JumpHostRequest, MetricMemory, RemoteDirectoryEntry,
-        RemoteDirectoryListing, RemoteEntryKind, RemoteTextFile, ServerMetricsSnapshot,
-        SessionOutputPayload, SessionState, SessionStatus, SessionStatusPayload,
-        SshAlgorithmPolicy, TerminalEncoding, TransferConflictAction, TransferConflictPolicy,
-        TransferConflictPromptPayload, TransferDirection, TransferProgressPayload, TransferStatus,
-        TransferTask,
+        HostKeyApproval, HostKeyInspection, JumpHostRequest, RemoteDirectoryEntry,
+        RemoteDirectoryListing, RemoteEntryKind, RemoteTextFile, SessionOutputPayload,
+        SessionState, SessionStatus, SessionStatusPayload, SshAlgorithmPolicy, TerminalEncoding,
+        TransferConflictAction, TransferConflictPolicy, TransferConflictPromptPayload,
+        TransferDirection, TransferProgressPayload, TransferStatus, TransferTask,
     },
     network,
     remote_watch::{RemoteWatchHost, RemoteWatchRegistry, TauriRemoteWatchHost},
@@ -1456,6 +1455,9 @@ async fn run_session(
         tauri::async_runtime::spawn(run_sftp_worker(Arc::clone(&handle), sftp_receiver));
     let mut transfer_controls = std::collections::HashMap::<String, TransferControl>::new();
     let mut transfer_handles = JoinSet::new();
+    let metrics_state = Arc::new(Mutex::new(crate::metrics::MetricsSessionState::default()));
+    let exec_limiter = Arc::new(tokio::sync::Semaphore::new(8));
+    let mut exec_handles = JoinSet::new();
     let (mut reader, writer) = channel.split();
     if let Some(command) = startup_command {
         let mut normalized = command.replace("\r\n", "\n");
@@ -1513,7 +1515,115 @@ async fn run_session(
                 }
                 Some(SessionCommand::ReadRemoteText { path, response }) => enqueue_sftp_request(&sftp_commands, SftpRequest::ReadText { path, response }),
                 Some(SessionCommand::SaveRemoteText { path, content, expected_version, overwrite, response }) => enqueue_sftp_request(&sftp_commands, SftpRequest::SaveText { path, content, expected_version, overwrite, response }),
-                Some(SessionCommand::CollectMetrics { response }) => enqueue_sftp_request(&sftp_commands, SftpRequest::CollectMetrics { session_id: session_id.clone(), response }),
+                Some(SessionCommand::CollectMetrics { response }) => {
+                    let permit = match Arc::clone(&exec_limiter).try_acquire_owned() {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            let _ = response.send(Err(AppError::monitor(
+                                "MONITOR-COLLECTION-FAILED",
+                                "监控与命令并发队列繁忙，请稍后重试",
+                                "exec limiter exhausted",
+                                true,
+                            )));
+                            continue;
+                        }
+                    };
+                    let exec_handle = Arc::clone(&handle);
+                    let exec_session_id = session_id.clone();
+                    let exec_metrics_state = Arc::clone(&metrics_state);
+                    exec_handles.spawn(async move {
+                        let _permit = permit;
+                        let res = crate::metrics::collect_server_metrics(
+                            &exec_handle,
+                            exec_session_id,
+                            exec_metrics_state,
+                        )
+                        .await;
+                        let _ = response.send(res);
+                    });
+                }
+                Some(SessionCommand::ListRemoteProcesses { limit, response }) => {
+                    let permit = match Arc::clone(&exec_limiter).try_acquire_owned() {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            let _ = response.send(Err(AppError::monitor(
+                                "MONITOR-PROCESS-LIST-FAILED",
+                                "监控与命令并发队列繁忙，请稍后重试",
+                                "exec limiter exhausted",
+                                true,
+                            )));
+                            continue;
+                        }
+                    };
+                    let exec_handle = Arc::clone(&handle);
+                    let exec_session_id = session_id.clone();
+                    exec_handles.spawn(async move {
+                        let _permit = permit;
+                        let res = crate::metrics::list_remote_processes(
+                            &exec_handle,
+                            exec_session_id,
+                            limit,
+                        )
+                        .await;
+                        let _ = response.send(res);
+                    });
+                }
+                Some(SessionCommand::SignalRemoteProcess { pid, signal, response }) => {
+                    let permit = match Arc::clone(&exec_limiter).try_acquire_owned() {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            let _ = response.send(Err(AppError::monitor(
+                                "MONITOR-PROCESS-SIGNAL-FAILED",
+                                "监控与命令并发队列繁忙，请稍后重试",
+                                "exec limiter exhausted",
+                                true,
+                            )));
+                            continue;
+                        }
+                    };
+                    let exec_handle = Arc::clone(&handle);
+                    exec_handles.spawn(async move {
+                        let _permit = permit;
+                        let res =
+                            crate::metrics::signal_remote_process(&exec_handle, pid, signal).await;
+                        let _ = response.send(res);
+                    });
+                }
+                Some(SessionCommand::ExecCommand {
+                    command,
+                    timeout,
+                    max_output_bytes,
+                    cancel,
+                    response,
+                }) => {
+                    let permit = match Arc::clone(&exec_limiter).try_acquire_owned() {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            let _ = response.send(Err(AppError::operations(
+                                "BATCH-EXEC-FAILED",
+                                "会话并发命令队列已满，请稍后重试",
+                                "exec limiter exhausted",
+                                true,
+                            )));
+                            continue;
+                        }
+                    };
+                    let exec_handle = Arc::clone(&handle);
+                    let exec_session_id = session_id.clone();
+                    exec_handles.spawn(async move {
+                        let _permit = permit;
+                        let res = crate::metrics::execute_remote_command(
+                            &exec_handle,
+                            exec_session_id,
+                            command,
+                            timeout,
+                            max_output_bytes,
+                            cancel,
+                        )
+                        .await;
+                        let _ = response.send(Ok(res));
+                    });
+                }
                 Some(SessionCommand::StartTransfer { direction, sources, target_directory, conflict_policy, bandwidth_limit_kbps, response }) => {
                     let clamped_limit = bandwidth_limit_kbps.min(1_000_000);
                     let task = new_transfer_task(&session_id, direction, sources, target_directory, conflict_policy, clamped_limit);
@@ -1602,6 +1712,7 @@ async fn run_session(
                     transfer_controls.remove(&task_id);
                 }
             }
+            _completed = exec_handles.join_next(), if !exec_handles.is_empty() => {}
             message = reader.wait() => match message {
                 Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
                     let decoded = codec.decode_output(&data, false);
@@ -1639,6 +1750,11 @@ async fn run_session(
     drop(sftp_commands);
     sftp_worker.abort();
     let _ = sftp_worker.await;
+    exec_handles.abort_all();
+    while exec_handles.join_next().await.is_some() {}
+    if let Some(logs) = app.try_state::<crate::session_log::SessionLogRegistry>() {
+        logs.stop_session(&session_id);
+    }
     for (_, control) in transfer_controls.drain() {
         let _ = control.signal.send(TransferSignal::Cancelled);
     }
@@ -1726,10 +1842,6 @@ enum SftpRequest {
         overwrite: bool,
         response: oneshot::Sender<Result<RemoteTextFile, AppError>>,
     },
-    CollectMetrics {
-        session_id: String,
-        response: oneshot::Sender<Result<ServerMetricsSnapshot, AppError>>,
-    },
     DeployPublicKey {
         public_key_line: String,
         fingerprint_sha256: String,
@@ -1759,9 +1871,6 @@ fn enqueue_sftp_request(sender: &mpsc::Sender<SftpRequest>, request: SftpRequest
                 let _ = response.send(Err(failure()));
             }
             SftpRequest::ReadText { response, .. } | SftpRequest::SaveText { response, .. } => {
-                let _ = response.send(Err(failure()));
-            }
-            SftpRequest::CollectMetrics { response, .. } => {
                 let _ = response.send(Err(failure()));
             }
             SftpRequest::DeployPublicKey { response, .. } => {
@@ -1862,12 +1971,6 @@ async fn run_sftp_worker(
                     )
                     .await,
                 );
-            }
-            SftpRequest::CollectMetrics {
-                session_id,
-                response,
-            } => {
-                let _ = response.send(collect_server_metrics(&handle, session_id).await);
             }
             SftpRequest::DeployPublicKey {
                 public_key_line,
@@ -2348,103 +2451,6 @@ fn validate_remote_text_path(path: &str) -> Result<(), AppError> {
     } else {
         Ok(())
     }
-}
-
-async fn collect_server_metrics(
-    handle: &client::Handle<VerifiedHandler>,
-    session_id: String,
-) -> Result<ServerMetricsSnapshot, AppError> {
-    const COMMAND: &str = "LC_ALL=C sh -c 'printf \"uptime=\"; cut -d\" \" -f1 /proc/uptime; printf \"load=\"; cat /proc/loadavg; awk '\"'\"'/MemTotal/{t=$2}/MemAvailable/{a=$2}END{printf \"memory=%d,%d\\n\",t*1024,a*1024}'\"'\"' /proc/meminfo'";
-    let output = tokio::time::timeout(Duration::from_secs(4), async {
-        let mut channel = handle
-            .channel_open_session()
-            .await
-            .map_err(map_russh_error)?;
-        channel.exec(true, COMMAND).await.map_err(map_russh_error)?;
-        let mut bytes = Vec::new();
-        while let Some(message) = channel.wait().await {
-            match message {
-                ChannelMsg::Data { data } => {
-                    if bytes.len() + data.len() > 64 * 1024 {
-                        return Err(AppError::operations(
-                            "MONITOR-COLLECTION-FAILED",
-                            "监控输出超过安全上限",
-                            "output limit",
-                            true,
-                        ));
-                    }
-                    bytes.extend_from_slice(&data);
-                }
-                ChannelMsg::Eof | ChannelMsg::Close | ChannelMsg::ExitStatus { .. } => break,
-                _ => {}
-            }
-        }
-        String::from_utf8(bytes).map_err(|_| {
-            AppError::operations(
-                "MONITOR-COLLECTION-FAILED",
-                "监控输出不是 UTF-8",
-                "invalid UTF-8",
-                true,
-            )
-        })
-    })
-    .await
-    .map_err(|_| {
-        AppError::operations(
-            "MONITOR-COLLECTION-FAILED",
-            "监控采集超时",
-            "four second timeout",
-            true,
-        )
-    })??;
-    parse_metrics(session_id, &output)
-}
-
-fn parse_metrics(session_id: String, output: &str) -> Result<ServerMetricsSnapshot, AppError> {
-    let mut uptime = None;
-    let mut load = None;
-    let mut memory = None;
-    for line in output.lines() {
-        if let Some(value) = line.strip_prefix("uptime=") {
-            uptime = value.trim().parse::<f64>().ok().map(|value| value as u64);
-        } else if let Some(value) = line.strip_prefix("load=") {
-            let values = value
-                .split_whitespace()
-                .take(3)
-                .filter_map(|item| item.parse().ok())
-                .collect::<Vec<f64>>();
-            if values.len() == 3 {
-                load = Some([values[0], values[1], values[2]]);
-            }
-        } else if let Some(value) = line.strip_prefix("memory=") {
-            let values = value
-                .split(',')
-                .filter_map(|item| item.parse().ok())
-                .collect::<Vec<u64>>();
-            if values.len() == 2 {
-                memory = Some(MetricMemory {
-                    total: values[0],
-                    used: values[0].saturating_sub(values[1]),
-                    available: values[1],
-                });
-            }
-        }
-    }
-    if uptime.is_none() && load.is_none() && memory.is_none() {
-        return Err(AppError::operations(
-            "MONITOR-UNSUPPORTED",
-            "远端系统不支持 /proc 监控",
-            "no supported metrics",
-            false,
-        ));
-    }
-    Ok(ServerMetricsSnapshot {
-        session_id,
-        captured_at: chrono::Utc::now().to_rfc3339(),
-        uptime_seconds: uptime,
-        load,
-        memory,
-    })
 }
 
 async fn browse_remote_directory(
@@ -4503,12 +4509,17 @@ fn map_sftp_error(error: russh_sftp::client::error::Error) -> AppError {
 
 #[cfg(test)]
 mod operations_productivity_tests {
-    use super::{parse_metrics, validate_remote_text_path};
+    use super::validate_remote_text_path;
+    use crate::metrics::{parse_metrics_with_state, MetricsSessionState};
+
     #[test]
     fn parses_partial_linux_metrics_without_failing_the_session() {
-        let value = parse_metrics(
+        let mut state = MetricsSessionState::default();
+        let value = parse_metrics_with_state(
             "session".into(),
             "uptime=123.5\nload=0.10 0.20 0.30 1/2\nmemory=1000,400\n",
+            std::time::Instant::now(),
+            &mut state,
         )
         .unwrap();
         assert_eq!(value.uptime_seconds, Some(123));
@@ -4721,6 +4732,9 @@ mod sftp_tests {
 }
 
 fn emit_terminal_output(app: &AppHandle, session_id: &str, data: Vec<u8>) -> Result<(), AppError> {
+    if let Some(logs) = app.try_state::<crate::session_log::SessionLogRegistry>() {
+        logs.record_output(session_id, &data);
+    }
     app.emit(
         SESSION_OUTPUT_EVENT,
         SessionOutputPayload {
@@ -5566,6 +5580,67 @@ mod tests {
             session.channel_success(channel)?;
             for chunk in self.startup_output.chunks(64 * 1024) {
                 session.data(channel, chunk.to_vec())?;
+            }
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: ChannelId,
+            data: &[u8],
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            let cmd = String::from_utf8_lossy(data).into_owned();
+            session.channel_success(channel)?;
+            if cmd.contains("__CPU_STAT__") {
+                let metrics_payload = "\
+sys_os=Linux
+sys_kernel=6.8.0-loopback
+sys_arch=x86_64
+sys_host=loopback-node
+platform=linux
+sys_distro=Ubuntu 24.04 LTS
+sys_ips=127.0.0.10
+uptime=3600.5
+load=0.25 0.30 0.28
+memory=4294967296,2147483648
+__CPU_STAT__
+cpu  1000 0 200 8800 100 0 0 0
+cpu0 500 0 100 4400 50 0 0 0
+cpu1 500 0 100 4400 50 0 0 0
+__DISK_DF__
+/dev/sda1 104857600 41943040 62914560 40% /
+__DISK_IO__
+8 0 sda 100 0 2000 0 50 0 1000 0 0 0 0
+__NET_DEV__
+eth0: 100000 100 0 0 0 0 0 0 50000 50 0 0 0 0 0 0
+";
+                session.data(channel, metrics_payload.as_bytes().to_vec())?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+            } else if cmd.contains("ps -eo") {
+                let ps_payload =
+                    "  424     1 deploy   15.5  2.1  65536 R    worker          worker --serve\n";
+                session.data(channel, ps_payload.as_bytes().to_vec())?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+            } else if cmd.starts_with("kill -s ") {
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+            } else if cmd == "fail-exit" {
+                session.extended_data(channel, 1, b"simulated failure\n".to_vec())?;
+                session.exit_status_request(channel, 2)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+            } else {
+                let out = format!("ok:{cmd}\n");
+                session.data(channel, out.into_bytes())?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
             }
             Ok(())
         }
@@ -7175,6 +7250,105 @@ mod tests {
             .disconnect(russh::Disconnect::ByApplication, "test complete", "")
             .await
             .unwrap();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn loopback_metrics_processes_and_20_concurrent_batch_exec() {
+        use crate::metrics::{
+            collect_server_metrics, execute_remote_command, list_remote_processes,
+            signal_remote_process, MetricsSessionState,
+        };
+        use crate::models::{ProcessSignal, RemoteExecStatus};
+
+        let (address, fingerprint, server_task) = start_server().await;
+        let mut conn = request(address, AuthType::Password);
+
+        // 1. Verify loopback metrics + process list + signal over real SSH exec channels
+        let (handle, _, _, _) = connect_authenticated(&mut conn, &fingerprint, None)
+            .await
+            .unwrap();
+        let state = Arc::new(std::sync::Mutex::new(MetricsSessionState::default()));
+        let first = collect_server_metrics(&handle, "s-metrics".to_owned(), Arc::clone(&state))
+            .await
+            .unwrap();
+        assert_eq!(first.platform, "linux");
+        assert_eq!(first.cpu.as_ref().unwrap().sample_mode, "pending");
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let second = collect_server_metrics(&handle, "s-metrics".to_owned(), Arc::clone(&state))
+            .await
+            .unwrap();
+        assert_eq!(second.cpu.as_ref().unwrap().sample_mode, "delta");
+
+        let procs = list_remote_processes(&handle, "s-metrics".to_owned(), 50)
+            .await
+            .unwrap();
+        assert_eq!(procs.processes.len(), 1);
+        assert_eq!(procs.processes[0].pid, 424);
+
+        signal_remote_process(&handle, 424, ProcessSignal::Term)
+            .await
+            .unwrap();
+
+        handle
+            .disconnect(russh::Disconnect::ByApplication, "metrics complete", "")
+            .await
+            .unwrap();
+
+        // 2. Verify 20 concurrent loopback sessions executing batch commands simultaneously
+        let mut handles = Vec::new();
+        for _ in 0..20 {
+            let mut batch_conn = request(address, AuthType::Password);
+            let (h, _, _, _) = connect_authenticated(&mut batch_conn, &fingerprint, None)
+                .await
+                .unwrap();
+            handles.push(Arc::new(h));
+        }
+
+        let mut join_set = JoinSet::new();
+        for (idx, h) in handles.iter().enumerate() {
+            let h = Arc::clone(h);
+            let cmd = if idx == 19 {
+                "fail-exit".to_owned()
+            } else {
+                format!("uname -n #{idx}")
+            };
+            join_set.spawn(async move {
+                let (_tx, rx) = oneshot::channel();
+                execute_remote_command(
+                    &h,
+                    format!("session-{idx}"),
+                    cmd,
+                    Duration::from_secs(5),
+                    64 * 1024,
+                    rx,
+                )
+                .await
+            });
+        }
+
+        let mut results = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            results.push(joined.unwrap());
+        }
+        assert_eq!(results.len(), 20);
+        let succeeded = results
+            .iter()
+            .filter(|r| r.status == RemoteExecStatus::Succeeded)
+            .count();
+        let failed = results
+            .iter()
+            .filter(|r| r.status == RemoteExecStatus::Failed && r.exit_code == Some(2))
+            .count();
+        assert_eq!(succeeded, 19);
+        assert_eq!(failed, 1);
+
+        for h in handles {
+            let _ = h
+                .disconnect(russh::Disconnect::ByApplication, "batch complete", "")
+                .await;
+        }
         server_task.abort();
     }
 }

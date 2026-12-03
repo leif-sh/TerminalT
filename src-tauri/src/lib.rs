@@ -6,11 +6,13 @@ mod diagnostics;
 mod error;
 mod known_hosts;
 mod local_pty;
+mod metrics;
 mod models;
 mod network;
 mod quick_commands;
 mod remote_watch;
 mod session;
+mod session_log;
 mod settings;
 mod ssh_client;
 mod ssh_config_import;
@@ -24,19 +26,21 @@ use chrono::Utc;
 use error::AppError;
 use models::{
     AgentIdentityInfo, AssetTransferSummary, AuthType, AuthenticationPromptResponse,
-    CommitSshConfigImportRequest, ConnectionAssetSnapshot, ConnectionGroup, ConnectionProfile,
-    ConnectionProgressPayload, ConnectionRequest, ConnectionTestResult, DeployPublicKeyRequest,
-    DeployPublicKeyResult, DetectedLocalShell, GenerateSshKeyRequest, GeneratedSshKeyInfo,
-    GroupNameRequest, HealthResponse, HostKeyAction, HostKeyApproval, HostKeyInspection,
-    HostKeyStatus, IdentityProfile, JumpHostRequest, KeepaliveSettings, LocalDirectoryListing,
-    LocalProfileSnapshot, LocalTerminalProfile, ReconnectSavedSessionRequest,
-    RemoteDirectoryListing, RemoteWatchConflictAction, RemoteWatchEntry, SaveConnectionRequest,
-    SaveIdentityRequest, SaveLocalProfileRequest, SaveSftpBookmarkRequest, SaveTunnelRequest,
-    SavedSessionRequest, SessionBackendKind, SessionOutputPayload, SessionState, SessionStatus,
-    SessionStatusPayload, SftpBookmark, SshAlgorithmPolicy, SshConfigImportPreview,
-    SshConfigImportResult, StartLocalSessionRequest, TransferConflictPolicy,
-    TransferConflictResponse, TransferDirection, TransferTask, TunnelProfile, TunnelRuntimeState,
-    WindowState,
+    BatchExecRequest, BatchExecResult, CastRecordingData, CommitSshConfigImportRequest,
+    ConnectionAssetSnapshot, ConnectionGroup, ConnectionProfile, ConnectionProgressPayload,
+    ConnectionRequest, ConnectionTestResult, DeployPublicKeyRequest, DeployPublicKeyResult,
+    DetectedLocalShell, GenerateSshKeyRequest, GeneratedSshKeyInfo, GroupNameRequest,
+    HealthResponse, HostKeyAction, HostKeyApproval, HostKeyInspection, HostKeyStatus,
+    IdentityProfile, JumpHostRequest, KeepaliveSettings, LocalDirectoryListing,
+    LocalProfileSnapshot, LocalTerminalProfile, ProcessSignal, ReconnectSavedSessionRequest,
+    RemoteDirectoryListing, RemoteExecHostResult, RemoteExecStatus, RemoteProcessList,
+    RemoteWatchConflictAction, RemoteWatchEntry, SaveConnectionRequest, SaveIdentityRequest,
+    SaveLocalProfileRequest, SaveSftpBookmarkRequest, SaveTunnelRequest, SavedSessionRequest,
+    ScrollbackExportSummary, SessionBackendKind, SessionLogFormat, SessionLogStatus,
+    SessionOutputPayload, SessionState, SessionStatus, SessionStatusPayload, SftpBookmark,
+    SshAlgorithmPolicy, SshConfigImportPreview, SshConfigImportResult, StartLocalSessionRequest,
+    StartSessionLogRequest, TransferConflictPolicy, TransferConflictResponse, TransferDirection,
+    TransferTask, TunnelProfile, TunnelRuntimeState, WindowState,
 };
 use session::{OperationRegistry, SessionRegistry};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -105,6 +109,23 @@ fn save_quick_commands(
     snapshot: quick_commands::QuickCommandSnapshot,
 ) -> Result<quick_commands::QuickCommandSnapshot, AppError> {
     store.save(snapshot)
+}
+
+#[tauri::command]
+fn export_quick_commands(
+    store: State<'_, quick_commands::QuickCommandStore>,
+    path: String,
+) -> Result<quick_commands::QuickCommandTransferSummary, AppError> {
+    store.export_to(std::path::Path::new(&path))
+}
+
+#[tauri::command]
+fn import_quick_commands(
+    store: State<'_, quick_commands::QuickCommandStore>,
+    path: String,
+    replace: Option<bool>,
+) -> Result<quick_commands::QuickCommandTransferSummary, AppError> {
+    store.import_from(std::path::Path::new(&path), replace.unwrap_or(false))
 }
 
 #[tauri::command]
@@ -616,21 +637,27 @@ async fn restart_local_session(
 #[tauri::command]
 fn resize_mock_session(
     registry: State<'_, SessionRegistry>,
+    session_logs: State<'_, session_log::SessionLogRegistry>,
     session_id: String,
     columns: u16,
     rows: u16,
 ) -> Result<(), AppError> {
-    registry.resize(&session_id, columns, rows)
+    registry.resize(&session_id, columns, rows)?;
+    session_logs.record_resize(&session_id, columns, rows);
+    Ok(())
 }
 
 #[tauri::command]
 fn resize_session(
     registry: State<'_, SessionRegistry>,
+    session_logs: State<'_, session_log::SessionLogRegistry>,
     session_id: String,
     columns: u16,
     rows: u16,
 ) -> Result<(), AppError> {
-    registry.resize(&session_id, columns, rows)
+    registry.resize(&session_id, columns, rows)?;
+    session_logs.record_resize(&session_id, columns, rows);
+    Ok(())
 }
 
 #[tauri::command]
@@ -855,6 +882,300 @@ async fn collect_server_metrics(
     session_id: String,
 ) -> Result<models::ServerMetricsSnapshot, AppError> {
     registry.collect_metrics(&session_id).await
+}
+
+#[tauri::command]
+async fn list_remote_processes(
+    registry: State<'_, SessionRegistry>,
+    session_id: String,
+    limit: Option<u16>,
+) -> Result<RemoteProcessList, AppError> {
+    registry
+        .list_remote_processes(&session_id, limit.unwrap_or(100))
+        .await
+}
+
+#[tauri::command]
+async fn signal_remote_process(
+    registry: State<'_, SessionRegistry>,
+    diagnostics: State<'_, diagnostics::DiagnosticLog>,
+    session_id: String,
+    pid: u32,
+    signal: ProcessSignal,
+) -> Result<(), AppError> {
+    let result = registry
+        .signal_remote_process(&session_id, pid, signal)
+        .await;
+    let code = result.as_ref().err().map(|e| e.code);
+    diagnostics.record(
+        "remote-process-signal",
+        code,
+        &format!("session={session_id} pid={pid} signal={signal:?}"),
+    );
+    result
+}
+
+#[tauri::command]
+async fn batch_exec_remote_commands(
+    app: AppHandle,
+    operations: State<'_, OperationRegistry>,
+    diagnostics: State<'_, diagnostics::DiagnosticLog>,
+    request: BatchExecRequest,
+) -> Result<BatchExecResult, AppError> {
+    if request.operation_id.trim().is_empty() || request.operation_id.len() > 128 {
+        return Err(AppError::operations(
+            "BATCH-EXEC-INVALID",
+            "批量执行操作 ID 无效",
+            "invalid operation_id",
+            false,
+        ));
+    }
+    if request.command.trim().is_empty()
+        || request.command.len() > 16_384
+        || request.command.contains('\0')
+    {
+        return Err(AppError::operations(
+            "BATCH-EXEC-INVALID",
+            "批量执行命令不能为空、包含 NUL 字符或超过 16 KiB 上限",
+            "invalid command payload",
+            false,
+        ));
+    }
+    if request.session_ids.is_empty() || request.session_ids.len() > 50 {
+        return Err(AppError::operations(
+            "BATCH-EXEC-INVALID",
+            "请选择 1～50 个目标会话",
+            "session_ids count must be 1..=50",
+            false,
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut session_ids = Vec::with_capacity(request.session_ids.len());
+    for id in &request.session_ids {
+        let trimmed = id.trim();
+        if trimmed.is_empty() || trimmed.len() > 128 {
+            return Err(AppError::operations(
+                "BATCH-EXEC-INVALID",
+                "存在无效的会话 ID",
+                "empty or oversized session id",
+                false,
+            ));
+        }
+        if seen.insert(trimmed.to_owned()) {
+            session_ids.push(trimmed.to_owned());
+        }
+    }
+
+    let timeout_secs = request.timeout_seconds.unwrap_or(30).clamp(1, 300);
+    let max_output_bytes = request
+        .max_output_bytes
+        .unwrap_or(256 * 1024)
+        .clamp(4 * 1024, 1024 * 1024);
+    let timeout = time::Duration::from_secs(timeout_secs);
+
+    let cancel_rx = operations.register(request.operation_id.clone())?;
+    let (cancel_tx, cancel_watch) = tokio::sync::watch::channel(false);
+    let cancel_watcher = tauri::async_runtime::spawn(async move {
+        let _ = cancel_rx.await;
+        let _ = cancel_tx.send(true);
+    });
+
+    let started = std::time::Instant::now();
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(20));
+    let mut join_set = tokio::task::JoinSet::new();
+    let command = std::sync::Arc::new(request.command);
+
+    for (index, sid) in session_ids.iter().enumerate() {
+        let app_handle = app.clone();
+        let session_id = sid.clone();
+        let cmd = std::sync::Arc::clone(&command);
+        let sem = std::sync::Arc::clone(&semaphore);
+        let mut watch_rx = cancel_watch.clone();
+        join_set.spawn(async move {
+            let _permit = match sem.acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => {
+                    return (
+                        index,
+                        RemoteExecHostResult {
+                            session_id,
+                            status: RemoteExecStatus::Cancelled,
+                            exit_code: None,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            truncated: false,
+                            duration_ms: 0,
+                            error_code: Some("OPERATION-CANCELLED".to_owned()),
+                            error_message: Some("操作已取消".to_owned()),
+                        },
+                    );
+                }
+            };
+            if *watch_rx.borrow() {
+                return (
+                    index,
+                    RemoteExecHostResult {
+                        session_id,
+                        status: RemoteExecStatus::Cancelled,
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        truncated: false,
+                        duration_ms: 0,
+                        error_code: Some("OPERATION-CANCELLED".to_owned()),
+                        error_message: Some("操作已取消".to_owned()),
+                    },
+                );
+            }
+
+            let (host_cancel_tx, host_cancel_rx) = oneshot::channel();
+            let forwarder = tauri::async_runtime::spawn(async move {
+                if watch_rx.changed().await.is_ok() && *watch_rx.borrow() {
+                    let _ = host_cancel_tx.send(());
+                }
+            });
+
+            let result = app_handle
+                .state::<SessionRegistry>()
+                .exec_remote_command(
+                    &session_id,
+                    (*cmd).clone(),
+                    timeout,
+                    max_output_bytes,
+                    host_cancel_rx,
+                )
+                .await;
+            forwarder.abort();
+
+            let host_result = match result {
+                Ok(r) => r,
+                Err(err) => {
+                    let status = match err.code {
+                        "SESSION-NOT-FOUND" => RemoteExecStatus::Disconnected,
+                        "LOCAL-PTY-UNSUPPORTED" => RemoteExecStatus::Unsupported,
+                        "OPERATION-CANCELLED" => RemoteExecStatus::Cancelled,
+                        _ => RemoteExecStatus::Failed,
+                    };
+                    RemoteExecHostResult {
+                        session_id,
+                        status,
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        truncated: false,
+                        duration_ms: 0,
+                        error_code: Some(err.code.to_owned()),
+                        error_message: Some(err.message),
+                    }
+                }
+            };
+            (index, host_result)
+        });
+    }
+
+    let mut ordered: Vec<Option<RemoteExecHostResult>> = vec![None; session_ids.len()];
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok((index, host_result)) = joined {
+            if index < ordered.len() {
+                ordered[index] = Some(host_result);
+            }
+        }
+    }
+    let _ = operations.finish(&request.operation_id);
+    cancel_watcher.abort();
+    let _ = cancel_watch.has_changed();
+
+    let results: Vec<RemoteExecHostResult> = ordered
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| {
+            item.unwrap_or_else(|| RemoteExecHostResult {
+                session_id: session_ids[index].clone(),
+                status: RemoteExecStatus::Failed,
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                truncated: false,
+                duration_ms: 0,
+                error_code: Some("BATCH-EXEC-FAILED".to_owned()),
+                error_message: Some("执行任务未能完成".to_owned()),
+            })
+        })
+        .collect();
+
+    let total = results.len();
+    let succeeded = results
+        .iter()
+        .filter(|item| item.status == RemoteExecStatus::Succeeded)
+        .count();
+    let failed = total.saturating_sub(succeeded);
+    let duration_ms = started.elapsed().as_millis() as u64;
+
+    diagnostics.record(
+        "batch-exec",
+        None,
+        &format!(
+            "operation={} total={} succeeded={} failed={} duration_ms={}",
+            request.operation_id, total, succeeded, failed, duration_ms
+        ),
+    );
+
+    Ok(BatchExecResult {
+        operation_id: request.operation_id,
+        total,
+        succeeded,
+        failed,
+        duration_ms,
+        results,
+    })
+}
+
+#[tauri::command]
+fn start_session_log(
+    registry: State<'_, session_log::SessionLogRegistry>,
+    request: StartSessionLogRequest,
+) -> Result<SessionLogStatus, AppError> {
+    registry.start(request)
+}
+
+#[tauri::command]
+async fn stop_session_log(
+    registry: State<'_, session_log::SessionLogRegistry>,
+    session_id: String,
+    format: SessionLogFormat,
+) -> Result<SessionLogStatus, AppError> {
+    registry.stop(&session_id, format).await
+}
+
+#[tauri::command]
+fn list_session_logs(
+    registry: State<'_, session_log::SessionLogRegistry>,
+    session_id: Option<String>,
+) -> Result<Vec<SessionLogStatus>, AppError> {
+    registry.list(session_id.as_deref())
+}
+
+#[tauri::command]
+fn export_session_scrollback(
+    registry: State<'_, session_log::SessionLogRegistry>,
+    path: String,
+    content: String,
+) -> Result<ScrollbackExportSummary, AppError> {
+    registry.export_scrollback(&path, &content)
+}
+
+#[tauri::command]
+async fn read_cast_recording(path: String) -> Result<CastRecordingData, AppError> {
+    tauri::async_runtime::spawn_blocking(move || session_log::read_cast_recording(&path))
+        .await
+        .map_err(|error| {
+            AppError::session_log(
+                "SESSION-LOG-IO-FAILED",
+                "读取 .cast 录制任务失败",
+                error.to_string(),
+                false,
+            )
+        })?
 }
 
 #[tauri::command]
@@ -1690,7 +2011,12 @@ pub fn run() {
             app.manage(local_pty::LocalProfileStore::new(
                 data_dir.join("local-profiles.json"),
             ));
-            let diagnostics = diagnostics::DiagnosticLog::new(data_dir.join("logs"));
+            let logs_dir = data_dir.join("logs");
+            app.manage(session_log::SessionLogRegistry::new(
+                data_dir.clone(),
+                logs_dir.clone(),
+            ));
+            let diagnostics = diagnostics::DiagnosticLog::new(logs_dir);
             diagnostics.record(
                 "application-start",
                 None,
@@ -1745,6 +2071,8 @@ pub fn run() {
             save_workspace,
             load_quick_commands,
             save_quick_commands,
+            export_quick_commands,
+            import_quick_commands,
             diagnostics_path,
             clear_diagnostics,
             export_diagnostics,
@@ -1800,6 +2128,14 @@ pub fn run() {
             read_remote_text,
             save_remote_text,
             collect_server_metrics,
+            list_remote_processes,
+            signal_remote_process,
+            batch_exec_remote_commands,
+            start_session_log,
+            stop_session_log,
+            list_session_logs,
+            export_session_scrollback,
+            read_cast_recording,
             start_transfer,
             pause_transfer,
             resume_transfer,
@@ -1883,6 +2219,15 @@ async fn shutdown_runtime(app: &AppHandle, for_update: bool) -> Result<(), AppEr
     {
         Ok(true) => {}
         Ok(false) => failures.push("SESSION-SHUTDOWN-TIMEOUT".to_owned()),
+        Err(error) => failures.push(error.code.to_owned()),
+    }
+    match app
+        .state::<session_log::SessionLogRegistry>()
+        .stop_all_bounded(time::Duration::from_secs(2))
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => failures.push("SESSION-LOG-SHUTDOWN-TIMEOUT".to_owned()),
         Err(error) => failures.push(error.code.to_owned()),
     }
     match app

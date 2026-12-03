@@ -1,13 +1,18 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { FitAddon } from '@xterm/addon-fit'
 import { SearchAddon } from '@xterm/addon-search'
 import { Unicode11Addon } from '@xterm/addon-unicode11'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import { WebglAddon } from '@xterm/addon-webgl'
-import { Terminal } from '@xterm/xterm'
+import { Terminal, type IDecoration, type IMarker } from '@xterm/xterm'
 import '@xterm/xterm/css/xterm.css'
 import { useDialog } from '../../components/dialogContext'
 import type { SessionState } from '../../domain/session/types'
+import {
+  compileHighlightRules,
+  findHighlightMatches,
+  mapRangeToTerminalColumns,
+} from '../../domain/terminal/highlights'
 import { resolveTerminalTheme, type TerminalSettings } from '../../domain/terminal/settings'
 import { matchesShortcut, RESERVED_SHELL_SHORTCUTS, formatKeyboardEventToShortcut } from '../../domain/terminal/shortcuts'
 import { listenToSessionOutput, openExternalUrl, resizeSession, writeSession } from '../../lib/ipc'
@@ -20,6 +25,18 @@ interface TerminalViewProps {
   onReconnect: () => void
   onCancelAutoReconnect?: () => void
   onRemoteCwdChange?: (path: string) => void
+  syncBroadcastActive?: boolean
+  syncBroadcastCount?: number
+  onSyncInput?: (data: string) => void
+  onExitSyncBroadcast?: () => void
+  activeLoggingLabel?: string
+  onTerminalNotification?: (notice: {
+    sessionId: string
+    kind: 'bell' | 'task-done'
+    durationSeconds?: number
+  }) => void
+  onRegisterScrollbackExporter?: (sessionId: string, exporter?: () => string) => void
+  onDimensionsChange?: (sessionId: string, columns: number, rows: number) => void
 }
 
 interface SearchResult {
@@ -34,13 +51,62 @@ interface ContextMenuPosition {
 
 const MIN_FONT_SIZE = 10
 const MAX_FONT_SIZE = 36
+const MAX_ACTIVE_DECORATIONS = 400
+const BELL_COOLDOWN_MS = 3000
+const TASK_SETTLE_IDLE_MS = 2500
 
-export function TerminalView({ session, active, settings, onReconnect, onCancelAutoReconnect, onRemoteCwdChange }: TerminalViewProps) {
+interface TrackedDecoration {
+  decoration: IDecoration
+  marker: IMarker
+}
+
+export function TerminalView({
+  session,
+  active,
+  settings,
+  onReconnect,
+  onCancelAutoReconnect,
+  onRemoteCwdChange,
+  syncBroadcastActive = false,
+  syncBroadcastCount = 0,
+  onSyncInput,
+  onExitSyncBroadcast,
+  activeLoggingLabel,
+  onTerminalNotification,
+  onRegisterScrollbackExporter,
+  onDimensionsChange,
+}: TerminalViewProps) {
   const dialog = useDialog()
   const dialogRef = useRef(dialog)
   dialogRef.current = dialog
   const onRemoteCwdChangeRef = useRef(onRemoteCwdChange)
   onRemoteCwdChangeRef.current = onRemoteCwdChange
+  const syncBroadcastActiveRef = useRef(syncBroadcastActive)
+  syncBroadcastActiveRef.current = syncBroadcastActive
+  const onSyncInputRef = useRef(onSyncInput)
+  onSyncInputRef.current = onSyncInput
+  const onExitSyncBroadcastRef = useRef(onExitSyncBroadcast)
+  onExitSyncBroadcastRef.current = onExitSyncBroadcast
+  const onTerminalNotificationRef = useRef(onTerminalNotification)
+  onTerminalNotificationRef.current = onTerminalNotification
+  const onRegisterScrollbackExporterRef = useRef(onRegisterScrollbackExporter)
+  onRegisterScrollbackExporterRef.current = onRegisterScrollbackExporter
+  const onDimensionsChangeRef = useRef(onDimensionsChange)
+  onDimensionsChangeRef.current = onDimensionsChange
+
+  const compiledRules = useMemo(
+    () => compileHighlightRules(settings.highlightRules),
+    [settings.highlightRules],
+  )
+  const compiledRulesRef = useRef(compiledRules)
+  compiledRulesRef.current = compiledRules
+
+  const trackedDecorationsRef = useRef<TrackedDecoration[]>([])
+  const lastHighlightedLineRef = useRef(0)
+  const lastBellAtRef = useRef(0)
+  const commandStartedAtRef = useRef<number | undefined>(undefined)
+  const sawOutputSinceCommandRef = useRef(false)
+  const taskSettleTimerRef = useRef<number | undefined>(undefined)
 
   const containerRef = useRef<HTMLDivElement>(null)
   const terminalRef = useRef<Terminal | undefined>(undefined)
@@ -152,6 +218,7 @@ export function TerminalView({ session, active, settings, onReconnect, onCancelA
       window.clearTimeout(resizeTimer)
       resizeTimer = window.setTimeout(() => {
         fitAddon.fit()
+        onDimensionsChangeRef.current?.(session.id, terminal.cols, terminal.rows)
         void resizeSession(session.id, { columns: terminal.cols, rows: terminal.rows })
       }, 100)
     }
@@ -159,8 +226,122 @@ export function TerminalView({ session, active, settings, onReconnect, onCancelA
     observer.observe(container)
     resize()
 
+    const clearTrackedDecorations = () => {
+      for (const item of trackedDecorationsRef.current) {
+        item.decoration.dispose()
+        item.marker.dispose()
+      }
+      trackedDecorationsRef.current = []
+      lastHighlightedLineRef.current = 0
+    }
+
+    const applyHighlights = (fromLine?: number) => {
+      const rules = compiledRulesRef.current
+      if (rules.length === 0) return
+      const buffer = terminal.buffer.active
+      if (buffer.type !== 'normal') return
+      const startLine = Math.max(
+        fromLine ?? lastHighlightedLineRef.current,
+        Math.max(0, buffer.length - 400),
+      )
+      const cursorAbsLine = buffer.baseY + buffer.cursorY
+      for (let lineIdx = startLine; lineIdx < buffer.length; lineIdx += 1) {
+        const line = buffer.getLine(lineIdx)
+        if (!line) continue
+        const text = line.translateToString(true)
+        if (!text) continue
+        const matches = findHighlightMatches(text, rules)
+        if (matches.length === 0) continue
+        for (const m of matches) {
+          const cols = mapRangeToTerminalColumns(line, m.start, m.length)
+          if (!cols) continue
+          const marker = terminal.registerMarker(lineIdx - cursorAbsLine)
+          if (!marker || marker.line < 0) continue
+          const decoration = terminal.registerDecoration({
+            marker,
+            x: cols.x,
+            width: cols.width,
+            foregroundColor: m.foreground,
+            backgroundColor: m.background,
+            layer: 'bottom',
+          })
+          if (!decoration) {
+            marker.dispose()
+            continue
+          }
+          trackedDecorationsRef.current.push({ decoration, marker })
+          while (trackedDecorationsRef.current.length > MAX_ACTIVE_DECORATIONS) {
+            const oldest = trackedDecorationsRef.current.shift()
+            oldest?.decoration.dispose()
+            oldest?.marker.dispose()
+          }
+        }
+      }
+      lastHighlightedLineRef.current = buffer.length
+    }
+
+    let highlightTimer: number | undefined
+    const scheduleHighlights = () => {
+      if (compiledRulesRef.current.length === 0) return
+      if (highlightTimer !== undefined) return
+      highlightTimer = window.setTimeout(() => {
+        highlightTimer = undefined
+        applyHighlights()
+      }, 80)
+    }
+
+    const completeLongTaskIfEligible = () => {
+      const startedAt = commandStartedAtRef.current
+      if (!startedAt) return
+      commandStartedAtRef.current = undefined
+      sawOutputSinceCommandRef.current = false
+      window.clearTimeout(taskSettleTimerRef.current)
+      taskSettleTimerRef.current = undefined
+      if (!settingsRef.current.longTaskNotificationEnabled) return
+      const elapsedSeconds = Math.floor((Date.now() - startedAt) / 1000)
+      if (elapsedSeconds >= settingsRef.current.longTaskThresholdSeconds) {
+        onTerminalNotificationRef.current?.({
+          sessionId: session.id,
+          kind: 'task-done',
+          durationSeconds: elapsedSeconds,
+        })
+      }
+    }
+
     const inputDisposable = terminal.onData((input) => {
-      if (statusRef.current === 'connected') void writeSession(session.id, input)
+      if (statusRef.current !== 'connected') return
+      if (input.includes('\r') || input.includes('\n')) {
+        commandStartedAtRef.current = Date.now()
+        sawOutputSinceCommandRef.current = false
+        window.clearTimeout(taskSettleTimerRef.current)
+      }
+      if (syncBroadcastActiveRef.current && onSyncInputRef.current) {
+        onSyncInputRef.current(input)
+      } else {
+        void writeSession(session.id, input)
+      }
+    })
+    const writeParsedDisposable = terminal.onWriteParsed(() => {
+      scheduleHighlights()
+      if (commandStartedAtRef.current) {
+        sawOutputSinceCommandRef.current = true
+        window.clearTimeout(taskSettleTimerRef.current)
+        taskSettleTimerRef.current = window.setTimeout(() => {
+          if (sawOutputSinceCommandRef.current) {
+            completeLongTaskIfEligible()
+          }
+        }, TASK_SETTLE_IDLE_MS)
+      }
+    })
+    const bellDisposable = terminal.onBell(() => {
+      if (!settingsRef.current.bellNotificationEnabled) return
+      const now = Date.now()
+      if (now - lastBellAtRef.current < BELL_COOLDOWN_MS) return
+      lastBellAtRef.current = now
+      onTerminalNotificationRef.current?.({
+        sessionId: session.id,
+        kind: 'bell',
+      })
     })
     const selectionDisposable = terminal.onSelectionChange(() => {
       if (settingsRef.current.copyOnSelect && terminal.hasSelection()) {
@@ -175,9 +356,21 @@ export function TerminalView({ session, active, settings, onReconnect, onCancelA
       if (next) onRemoteCwdChangeRef.current?.(next)
       return false
     })
+    const osc133Disposable = terminal.parser.registerOscHandler(133, (data) => {
+      if (data.startsWith('D')) {
+        completeLongTaskIfEligible()
+      }
+      return false
+    })
+
+    onRegisterScrollbackExporterRef.current?.(session.id, () => extractScrollbackText(terminal))
 
     terminal.attachCustomKeyEventHandler((event) => {
       if (event.type !== 'keydown') return true
+      if (event.key === 'Escape' && syncBroadcastActiveRef.current) {
+        onExitSyncBroadcastRef.current?.()
+        return false
+      }
       const key = event.key.toLowerCase()
       if (event.ctrlKey && event.shiftKey && key === 'c') {
         void copySelection(terminal)
@@ -225,11 +418,18 @@ export function TerminalView({ session, active, settings, onReconnect, onCancelA
     return () => {
       disposed = true
       window.clearTimeout(resizeTimer)
+      window.clearTimeout(highlightTimer)
+      window.clearTimeout(taskSettleTimerRef.current)
+      onRegisterScrollbackExporterRef.current?.(session.id, undefined)
+      clearTrackedDecorations()
       unlisten?.()
       inputDisposable.dispose()
+      writeParsedDisposable.dispose()
+      bellDisposable.dispose()
       selectionDisposable.dispose()
       searchDisposable.dispose()
       osc7Disposable.dispose()
+      osc133Disposable.dispose()
       observer.disconnect()
       if (webglAddon && !webglDisposed) {
         webglDisposed = true
@@ -241,6 +441,54 @@ export function TerminalView({ session, active, settings, onReconnect, onCancelA
       searchAddonRef.current = undefined
     }
   }, [session.id])
+
+  useEffect(() => {
+    const terminal = terminalRef.current
+    if (!terminal) return
+    for (const item of trackedDecorationsRef.current) {
+      item.decoration.dispose()
+      item.marker.dispose()
+    }
+    trackedDecorationsRef.current = []
+    lastHighlightedLineRef.current = 0
+    if (compiledRules.length === 0) return
+    const buffer = terminal.buffer.active
+    if (buffer.type !== 'normal') return
+    const startLine = Math.max(0, buffer.length - 400)
+    const cursorAbsLine = buffer.baseY + buffer.cursorY
+    for (let lineIdx = startLine; lineIdx < buffer.length; lineIdx += 1) {
+      const line = buffer.getLine(lineIdx)
+      if (!line) continue
+      const text = line.translateToString(true)
+      if (!text) continue
+      const matches = findHighlightMatches(text, compiledRules)
+      for (const m of matches) {
+        const cols = mapRangeToTerminalColumns(line, m.start, m.length)
+        if (!cols) continue
+        const marker = terminal.registerMarker(lineIdx - cursorAbsLine)
+        if (!marker || marker.line < 0) continue
+        const decoration = terminal.registerDecoration({
+          marker,
+          x: cols.x,
+          width: cols.width,
+          foregroundColor: m.foreground,
+          backgroundColor: m.background,
+          layer: 'bottom',
+        })
+        if (!decoration) {
+          marker.dispose()
+          continue
+        }
+        trackedDecorationsRef.current.push({ decoration, marker })
+        while (trackedDecorationsRef.current.length > MAX_ACTIVE_DECORATIONS) {
+          const oldest = trackedDecorationsRef.current.shift()
+          oldest?.decoration.dispose()
+          oldest?.marker.dispose()
+        }
+      }
+    }
+    lastHighlightedLineRef.current = buffer.length
+  }, [compiledRules])
 
   useEffect(() => {
     const terminal = terminalRef.current
@@ -310,7 +558,13 @@ export function TerminalView({ session, active, settings, onReconnect, onCancelA
   }
 
   const paste = (text: string) => {
-    if (statusRef.current === 'connected') terminalRef.current?.paste(text)
+    if (statusRef.current === 'connected') {
+      if (syncBroadcastActiveRef.current && onSyncInputRef.current) {
+        onSyncInputRef.current(text)
+      } else {
+        terminalRef.current?.paste(text)
+      }
+    }
     setPendingPaste(undefined)
     setContextMenu(undefined)
   }
@@ -340,6 +594,12 @@ export function TerminalView({ session, active, settings, onReconnect, onCancelA
         >
           {effectiveFontSize}px · 重置
         </button>
+      )}
+      {activeLoggingLabel && (
+        <div className="terminal-recording-badge" role="status">
+          <i aria-hidden="true" />
+          {activeLoggingLabel}
+        </div>
       )}
       {searchOpen && (
         <div className="terminal-search" role="search">
@@ -437,8 +697,20 @@ export function TerminalView({ session, active, settings, onReconnect, onCancelA
         <div className="paste-confirm-backdrop" role="presentation">
           <div className="paste-confirm" role="alertdialog" aria-modal="true" aria-labelledby={`paste-title-${session.id}`}>
             <span className="eyebrow">PASTE PROTECTION</span>
-            <h2 id={`paste-title-${session.id}`}>{session.backend === 'localPty' ? '确认粘贴到本地终端？' : '确认粘贴到远端？'}</h2>
-            <p>{session.backend === 'localPty' ? '内容包含多行或超过 1,000 个字符，粘贴后可能立即在本地 Shell 中执行。' : '内容包含多行或超过 1,000 个字符，粘贴后可能立即在远端执行。'}</p>
+            <h2 id={`paste-title-${session.id}`}>
+              {syncBroadcastActive
+                ? `确认广播粘贴到 ${syncBroadcastCount} 个窗格？`
+                : session.backend === 'localPty'
+                  ? '确认粘贴到本地终端？'
+                  : '确认粘贴到远端？'}
+            </h2>
+            <p>
+              {syncBroadcastActive
+                ? `内容包含多行或超过 1,000 个字符，且当前处于同步键入广播模式，将同时写入 ${syncBroadcastCount} 个已勾选窗格。`
+                : session.backend === 'localPty'
+                  ? '内容包含多行或超过 1,000 个字符，粘贴后可能立即在本地 Shell 中执行。'
+                  : '内容包含多行或超过 1,000 个字符，粘贴后可能立即在远端执行。'}
+            </p>
             <pre>{pendingPaste.slice(0, 4_000)}{pendingPaste.length > 4_000 ? '\n…（预览已截断）' : ''}</pre>
             <div>
               <button className="secondary-button" type="button" onClick={() => setPendingPaste(undefined)}>取消</button>
@@ -507,4 +779,23 @@ async function readClipboardForPaste(
   if (!text) return
   if (text.includes('\n') || text.includes('\r') || text.length > 1_000) setPendingPaste(text)
   else terminal.paste(text)
+}
+
+function extractScrollbackText(terminal: Terminal): string {
+  const buffer = terminal.buffer.active
+  const lines: string[] = []
+  for (let i = 0; i < buffer.length; i += 1) {
+    const line = buffer.getLine(i)
+    if (!line) continue
+    const text = line.translateToString(true)
+    if (line.isWrapped && lines.length > 0) {
+      lines[lines.length - 1] += text
+    } else {
+      lines.push(text)
+    }
+  }
+  while (lines.length > 0 && lines[lines.length - 1] === '') {
+    lines.pop()
+  }
+  return lines.join('\n')
 }

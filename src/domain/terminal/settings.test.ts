@@ -86,4 +86,36 @@ describe('terminal settings', () => {
       externalEditorCommand: '',
     })
   })
+
+  it('normalizes highlight rules and notification threshold bounds', () => {
+    const normalized = normalizeTerminalSettings({
+      bellNotificationEnabled: false,
+      longTaskNotificationEnabled: true,
+      longTaskThresholdSeconds: 1,
+      highlightRules: [
+        {
+          id: 'r1',
+          name: 'Error',
+          pattern: 'ERROR',
+          isRegex: false,
+          caseSensitive: false,
+          foreground: '#FB7185',
+          enabled: true,
+        },
+        {
+          id: 'r-invalid-color',
+          name: 'Bad',
+          pattern: 'WARN',
+          isRegex: false,
+          caseSensitive: false,
+          foreground: '#f00',
+          enabled: true,
+        },
+      ],
+    })
+    expect(normalized.bellNotificationEnabled).toBe(false)
+    expect(normalized.longTaskThresholdSeconds).toBe(3)
+    expect(normalized.highlightRules).toHaveLength(1)
+    expect(normalized.highlightRules[0].foreground).toBe('#fb7185')
+  })
 })

@@ -1,5 +1,17 @@
 import type { ITerminalOptions, ITheme } from '@xterm/xterm'
+import { normalizeHighlightRules } from './highlights'
 import { defaultShortcutBindings, normalizeShortcutBindings, type ShortcutBindings } from './shortcuts'
+
+export interface TerminalHighlightRule {
+  id: string
+  name: string
+  pattern: string
+  isRegex: boolean
+  caseSensitive: boolean
+  foreground?: string
+  background?: string
+  enabled: boolean
+}
 
 export type TerminalThemeName =
   | 'dark'
@@ -33,6 +45,10 @@ export interface TerminalSettings {
   customTheme?: CustomTerminalTheme
   terminalPriorityShortcuts: boolean
   shortcuts: ShortcutBindings
+  highlightRules: TerminalHighlightRule[]
+  bellNotificationEnabled: boolean
+  longTaskNotificationEnabled: boolean
+  longTaskThresholdSeconds: number
   confirmCloseSession: boolean
   keepaliveEnabled: boolean
   keepaliveSeconds: number
@@ -64,6 +80,10 @@ export const defaultTerminalSettings: TerminalSettings = {
   customTheme: undefined,
   terminalPriorityShortcuts: true,
   shortcuts: { ...defaultShortcutBindings },
+  highlightRules: [],
+  bellNotificationEnabled: true,
+  longTaskNotificationEnabled: true,
+  longTaskThresholdSeconds: 15,
   confirmCloseSession: true,
   keepaliveEnabled: true,
   keepaliveSeconds: 30,
@@ -195,6 +215,14 @@ export function normalizeTerminalSettings(value: unknown): TerminalSettings {
       ? input.terminalPriorityShortcuts
       : defaultTerminalSettings.terminalPriorityShortcuts,
     shortcuts: normalizeShortcutBindings(input.shortcuts),
+    highlightRules: normalizeHighlightRules(input.highlightRules),
+    bellNotificationEnabled: typeof input.bellNotificationEnabled === 'boolean'
+      ? input.bellNotificationEnabled
+      : defaultTerminalSettings.bellNotificationEnabled,
+    longTaskNotificationEnabled: typeof input.longTaskNotificationEnabled === 'boolean'
+      ? input.longTaskNotificationEnabled
+      : defaultTerminalSettings.longTaskNotificationEnabled,
+    longTaskThresholdSeconds: Math.round(clampNumber(input.longTaskThresholdSeconds, 3, 3600, defaultTerminalSettings.longTaskThresholdSeconds)),
     confirmCloseSession: typeof input.confirmCloseSession === 'boolean'
       ? input.confirmCloseSession
       : defaultTerminalSettings.confirmCloseSession,

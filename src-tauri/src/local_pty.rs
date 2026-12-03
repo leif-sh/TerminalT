@@ -1060,6 +1060,9 @@ async fn run_local_session_loop(
     if !output_buffer.is_empty() {
         let _ = emit_output(&app, &session_id, output_buffer);
     }
+    if let Some(logs) = app.try_state::<crate::session_log::SessionLogRegistry>() {
+        logs.stop_session(&session_id);
+    }
     let _ = app.state::<SessionRegistry>().remove_finished(&session_id);
     let _ = app.emit(
         SESSION_STATUS_EVENT,
@@ -1080,6 +1083,9 @@ async fn run_local_session_loop(
 }
 
 fn emit_output(app: &AppHandle, session_id: &str, data: Vec<u8>) -> Result<(), AppError> {
+    if let Some(logs) = app.try_state::<crate::session_log::SessionLogRegistry>() {
+        logs.record_output(session_id, &data);
+    }
     app.emit(
         SESSION_OUTPUT_EVENT,
         SessionOutputPayload {

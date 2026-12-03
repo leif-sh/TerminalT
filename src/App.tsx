@@ -16,6 +16,7 @@ import { SshKeyManagerModal } from './features/connections/SshKeyManagerModal'
 import { TunnelsView } from './features/tunnels/TunnelsView'
 import { UpdateSettings, UpdateStartupCheck } from './features/updates/UpdateSettings'
 import { LocalProfilesSettings } from './features/local/LocalProfilesSettings'
+import { CastPlayerModal } from './features/terminal/CastPlayerModal'
 import type { ConnectionAssetSnapshot, ConnectionDraft, ConnectionProfile, ConnectionRequest, GroupTreeNode, HostKeyApproval, SaveConnectionRequest } from './domain/connection/types'
 import { ENVIRONMENT_TAG_META, buildGroupTree, draftFromProfile, filterConnections, flattenGroupOptions, initialConnectionDraft, parseQuickTarget, toReconnectDraft } from './domain/connection/types'
 import { formatShellKindBadge, resolveDefaultLocalTarget, type DetectedLocalShell, type LocalProfileSnapshot } from './domain/local/types'
@@ -28,7 +29,8 @@ import {
   saveWindowState, writeSession,
 } from './lib/ipc'
 import { t } from './lib/i18n'
-import { normalizeCustomTheme, normalizeTerminalSettings, resolveTerminalTheme, terminalThemeOptions, type CustomTerminalTheme, type TerminalSettings } from './domain/terminal/settings'
+import { validateHighlightRule } from './domain/terminal/highlights'
+import { normalizeCustomTheme, normalizeTerminalSettings, resolveTerminalTheme, terminalThemeOptions, type CustomTerminalTheme, type TerminalHighlightRule, type TerminalSettings } from './domain/terminal/settings'
 import { defaultShortcutBindings, formatKeyboardEventToShortcut, SHORTCUT_ACTION_META, validateShortcutBindings, type ShortcutAction, type ShortcutBindings } from './domain/terminal/shortcuts'
 import type { RestorableSessionRef } from './domain/workspace/types'
 import { leafNodes } from './domain/workspace/types'
@@ -55,6 +57,7 @@ function App() {
   const [sshKeyModalOpen, setSshKeyModalOpen] = useState(false)
   const [sshConfigImportOpen, setSshConfigImportOpen] = useState(false)
   const [operationsOpen, setOperationsOpen] = useState(false)
+  const [castPlayerState, setCastPlayerState] = useState<{ open: boolean; path?: string }>({ open: false })
   const [sftpToggleSignal, setSftpToggleSignal] = useState(0)
   const [quickCommands, setQuickCommands] = useState<QuickCommandSnapshot>({ schemaVersion: 1, groups: [], commands: [] })
   const [detectedLocalShells, setDetectedLocalShells] = useState<DetectedLocalShell[]>([])
@@ -434,8 +437,16 @@ function App() {
         kind: 'action',
         title: '切换运维工具面板',
         shortcut: terminalSettings.shortcuts.toggleOperations,
-        keywords: 'operations quick commands monitor',
+        keywords: 'operations quick commands monitor batch exec',
         run: () => { setView('connections'); setOperationsOpen((value) => !value) },
+      },
+      {
+        id: 'action:open-cast-player',
+        kind: 'action',
+        title: '回放 .cast 会话录制',
+        subtitle: '打开 asciinema v2 (.cast) 本地回放播放器',
+        keywords: 'cast asciinema replay recording player',
+        run: () => { setChromeDrawerOpen(false); setCastPlayerState({ open: true }) },
       },
       {
         id: 'action:nav-tunnels',
@@ -662,6 +673,8 @@ function App() {
               sftpToggleSignal={sftpToggleSignal}
               onToggleOperations={() => setOperationsOpen((value) => !value)}
               onCloseOperations={() => setOperationsOpen(false)}
+              onOpenCastPlayer={(path) => setCastPlayerState({ open: true, path })}
+              onQuickCommandsChanged={setQuickCommands}
               onNewConnection={() => { setQuickSource(undefined); setDialogDraft({ ...initialConnectionDraft, timeoutSeconds: terminalSettings.connectionTimeoutSeconds }); setConnectionDialogOpen(true) }}
               onStartLocalSession={(profileId, title) => { void openLocalSession(profileId, title) }}
               onActivateTab={workspace.activateTab}
@@ -814,6 +827,12 @@ function App() {
         defaultGroupId={assets?.defaultGroupId ?? 'default'}
         onClose={() => setSshConfigImportOpen(false)}
         onImported={refreshAssets}
+      />
+      <CastPlayerModal
+        open={castPlayerState.open}
+        initialPath={castPlayerState.path}
+        settings={terminalSettings}
+        onClose={() => setCastPlayerState({ open: false })}
       />
     </main>
   )
@@ -1266,6 +1285,15 @@ function SettingsView({ currentVersion, settings, assets, detectedLocalShells, l
   const [logPath, setLogPath] = useState('')
   const [recordingAction, setRecordingAction] = useState<ShortcutAction>()
   const [shortcutError, setShortcutError] = useState<string>()
+  const [ruleName, setRuleName] = useState('')
+  const [rulePattern, setRulePattern] = useState('')
+  const [ruleIsRegex, setRuleIsRegex] = useState(true)
+  const [ruleCaseSensitive, setRuleCaseSensitive] = useState(false)
+  const [ruleUseFg, setRuleUseFg] = useState(true)
+  const [ruleFg, setRuleFg] = useState('#fb7185')
+  const [ruleUseBg, setRuleUseBg] = useState(false)
+  const [ruleBg, setRuleBg] = useState('#3b1824')
+  const [ruleError, setRuleError] = useState<string>()
   const update = <Key extends keyof TerminalSettings>(key: Key, value: TerminalSettings[Key]) => {
     onChange(normalizeTerminalSettings({ ...settings, [key]: value }))
   }
@@ -1359,6 +1387,86 @@ function SettingsView({ currentVersion, settings, assets, detectedLocalShells, l
           <SettingControl label="选中自动复制" hint="鼠标选区完成时自动写入剪贴板"><input type="checkbox" checked={settings.copyOnSelect} onChange={(event) => update('copyOnSelect', event.target.checked)} /></SettingControl>
           <SettingControl label="鼠标右键行为" hint="直接粘贴仍受多行/超长安全粘贴保护"><select value={settings.rightClickAction} onChange={(event) => update('rightClickAction', event.target.value as TerminalSettings['rightClickAction'])}><option value="menu">打开上下文菜单</option><option value="paste">直接粘贴剪贴板</option></select></SettingControl>
           <SettingControl label="中键点击粘贴" hint="按下鼠标滚轮中键粘贴到当前终端"><input type="checkbox" checked={settings.middleClickPaste} onChange={(event) => update('middleClickPaste', event.target.checked)} /></SettingControl>
+          <SettingControl label="Bell 响铃提醒" hint="收到终端 Bell 字符时触发工作区提醒"><input type="checkbox" checked={settings.bellNotificationEnabled} onChange={(event) => update('bellNotificationEnabled', event.target.checked)} /></SettingControl>
+          <SettingControl label="长任务完成提醒" hint="长耗时指令静默完成后提示并标记后台标签"><input type="checkbox" checked={settings.longTaskNotificationEnabled} onChange={(event) => update('longTaskNotificationEnabled', event.target.checked)} /></SettingControl>
+          <SettingControl label="长任务提醒阈值（秒）" hint="3～3600 秒"><input type="number" min="3" max="3600" disabled={!settings.longTaskNotificationEnabled} value={settings.longTaskThresholdSeconds} onChange={(event) => update('longTaskThresholdSeconds', Number(event.target.value))} /></SettingControl>
+        </div>
+        <div className="settings-card highlight-rules-card">
+          <div className="highlight-rules-header">
+            <div>
+              <strong>终端关键字高亮规则</strong>
+              <span>按正则或文本实时着重标记日志关键字（仅作用于普通终端缓冲）</span>
+            </div>
+          </div>
+          {ruleError && <div className="settings-error" role="alert">{ruleError}</div>}
+          <div className="highlight-rule-form">
+            <input value={ruleName} onChange={(e) => setRuleName(e.target.value)} placeholder="规则名称（如 ERROR）" />
+            <input value={rulePattern} onChange={(e) => setRulePattern(e.target.value)} placeholder="匹配文本或正则（如 ERROR|FATAL）" />
+            <label><input type="checkbox" checked={ruleIsRegex} onChange={(e) => setRuleIsRegex(e.target.checked)} />正则</label>
+            <label><input type="checkbox" checked={ruleCaseSensitive} onChange={(e) => setRuleCaseSensitive(e.target.checked)} />区分大小写</label>
+            <label><input type="checkbox" checked={ruleUseFg} onChange={(e) => setRuleUseFg(e.target.checked)} />前景<input type="color" disabled={!ruleUseFg} value={ruleFg} onChange={(e) => setRuleFg(e.target.value)} /></label>
+            <label><input type="checkbox" checked={ruleUseBg} onChange={(e) => setRuleUseBg(e.target.checked)} />背景<input type="color" disabled={!ruleUseBg} value={ruleBg} onChange={(e) => setRuleBg(e.target.value)} /></label>
+            <button
+              type="button"
+              onClick={() => {
+                const candidate: TerminalHighlightRule = {
+                  id: crypto.randomUUID(),
+                  name: ruleName.trim(),
+                  pattern: rulePattern,
+                  isRegex: ruleIsRegex,
+                  caseSensitive: ruleCaseSensitive,
+                  foreground: ruleUseFg ? ruleFg : undefined,
+                  background: ruleUseBg ? ruleBg : undefined,
+                  enabled: true,
+                }
+                const err = validateHighlightRule(candidate)
+                if (err) {
+                  setRuleError(err)
+                  return
+                }
+                setRuleError(undefined)
+                update('highlightRules', [...settings.highlightRules, candidate])
+                setRuleName('')
+                setRulePattern('')
+              }}
+            >
+              添加规则
+            </button>
+          </div>
+          {settings.highlightRules.length > 0 && (
+            <div className="highlight-rule-list">
+              {settings.highlightRules.map((rule) => (
+                <div className="highlight-rule-item" key={rule.id}>
+                  <input
+                    type="checkbox"
+                    checked={rule.enabled}
+                    aria-label={`启用高亮规则 ${rule.name}`}
+                    onChange={(e) =>
+                      update(
+                        'highlightRules',
+                        settings.highlightRules.map((r) => (r.id === rule.id ? { ...r, enabled: e.target.checked } : r)),
+                      )
+                    }
+                  />
+                  <strong>{rule.name}</strong>
+                  <code style={{ color: rule.foreground, backgroundColor: rule.background }}>{rule.pattern}</code>
+                  <small>{rule.isRegex ? '正则' : '文本'}{rule.caseSensitive ? ' · 大小写敏感' : ''}</small>
+                  <button
+                    type="button"
+                    className="danger"
+                    onClick={() =>
+                      update(
+                        'highlightRules',
+                        settings.highlightRules.filter((r) => r.id !== rule.id),
+                      )
+                    }
+                  >
+                    删除
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
         <div className={`terminal-settings-preview terminal-theme-${settings.theme}`} style={{ fontFamily: settings.fontFamily, fontSize: settings.fontSize, lineHeight: settings.lineHeight, backgroundColor: previewTheme.background, color: previewTheme.foreground }}><span>terminalt@preview</span> $ echo "设置预览"<br /><strong>设置预览</strong><i className={`preview-cursor ${settings.cursorBlink ? 'blink' : ''}`} style={{ backgroundColor: previewTheme.cursor }} /></div>
         <div className="architecture-note">

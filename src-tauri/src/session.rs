@@ -5,8 +5,9 @@ use tokio::time::{self, Duration};
 
 use crate::error::AppError;
 use crate::models::{
-    DeployPublicKeyResult, RemoteDirectoryListing, RemoteTextFile, ServerMetricsSnapshot,
-    TransferConflictPolicy, TransferDirection, TransferTask, TunnelProfile, TunnelRuntimeState,
+    DeployPublicKeyResult, ProcessSignal, RemoteDirectoryListing, RemoteExecHostResult,
+    RemoteProcessList, RemoteTextFile, ServerMetricsSnapshot, TransferConflictPolicy,
+    TransferDirection, TransferTask, TunnelProfile, TunnelRuntimeState,
 };
 
 #[derive(Debug)]
@@ -68,6 +69,22 @@ pub enum SessionCommand {
     },
     CollectMetrics {
         response: oneshot::Sender<Result<ServerMetricsSnapshot, AppError>>,
+    },
+    ListRemoteProcesses {
+        limit: u16,
+        response: oneshot::Sender<Result<RemoteProcessList, AppError>>,
+    },
+    SignalRemoteProcess {
+        pid: u32,
+        signal: ProcessSignal,
+        response: oneshot::Sender<Result<(), AppError>>,
+    },
+    ExecCommand {
+        command: String,
+        timeout: Duration,
+        max_output_bytes: usize,
+        cancel: oneshot::Receiver<()>,
+        response: oneshot::Sender<Result<RemoteExecHostResult, AppError>>,
     },
     StartTransfer {
         direction: TransferDirection,
@@ -478,6 +495,68 @@ impl SessionRegistry {
         let (response, receiver) = oneshot::channel();
         commands
             .send(SessionCommand::CollectMetrics { response })
+            .await
+            .map_err(|error| AppError::session_command_failed(error.to_string()))?;
+        receiver
+            .await
+            .map_err(|error| AppError::session_command_failed(error.to_string()))?
+    }
+
+    pub async fn list_remote_processes(
+        &self,
+        session_id: &str,
+        limit: u16,
+    ) -> Result<RemoteProcessList, AppError> {
+        let commands = self.ssh_commands(session_id)?;
+        let (response, receiver) = oneshot::channel();
+        commands
+            .send(SessionCommand::ListRemoteProcesses { limit, response })
+            .await
+            .map_err(|error| AppError::session_command_failed(error.to_string()))?;
+        receiver
+            .await
+            .map_err(|error| AppError::session_command_failed(error.to_string()))?
+    }
+
+    pub async fn signal_remote_process(
+        &self,
+        session_id: &str,
+        pid: u32,
+        signal: ProcessSignal,
+    ) -> Result<(), AppError> {
+        let commands = self.ssh_commands(session_id)?;
+        let (response, receiver) = oneshot::channel();
+        commands
+            .send(SessionCommand::SignalRemoteProcess {
+                pid,
+                signal,
+                response,
+            })
+            .await
+            .map_err(|error| AppError::session_command_failed(error.to_string()))?;
+        receiver
+            .await
+            .map_err(|error| AppError::session_command_failed(error.to_string()))?
+    }
+
+    pub async fn exec_remote_command(
+        &self,
+        session_id: &str,
+        command: String,
+        timeout: Duration,
+        max_output_bytes: usize,
+        cancel: oneshot::Receiver<()>,
+    ) -> Result<RemoteExecHostResult, AppError> {
+        let commands = self.ssh_commands(session_id)?;
+        let (response, receiver) = oneshot::channel();
+        commands
+            .send(SessionCommand::ExecCommand {
+                command,
+                timeout,
+                max_output_bytes,
+                cancel,
+                response,
+            })
             .await
             .map_err(|error| AppError::session_command_failed(error.to_string()))?;
         receiver

@@ -10,6 +10,63 @@ use crate::{assets::atomic_write, error::AppError};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
+pub struct TerminalHighlightRule {
+    pub id: String,
+    pub name: String,
+    pub pattern: String,
+    pub is_regex: bool,
+    pub case_sensitive: bool,
+    pub foreground: Option<String>,
+    pub background: Option<String>,
+    pub enabled: bool,
+}
+
+impl TerminalHighlightRule {
+    fn validate(&self) -> Result<(), AppError> {
+        let id = self.id.trim();
+        if id.is_empty() || id.chars().count() > 64 {
+            return Err(AppError::validation("高亮规则 ID 无效"));
+        }
+        let name = self.name.trim();
+        if name.is_empty() || name.chars().count() > 64 {
+            return Err(AppError::validation("高亮规则名称长度必须为 1～64 个字符"));
+        }
+        if self.pattern.is_empty()
+            || self.pattern.chars().count() > 256
+            || self.pattern.contains(['\0', '\r', '\n'])
+        {
+            return Err(AppError::validation(
+                "高亮规则匹配模式无效或超过 256 个字符",
+            ));
+        }
+        let fg = self
+            .foreground
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let bg = self
+            .background
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        if fg.is_none() && bg.is_none() {
+            return Err(AppError::validation("高亮规则至少需要设置前景色或背景色"));
+        }
+        for (label, value) in [("前景色", fg), ("背景色", bg)] {
+            if let Some(color) = value {
+                if !is_valid_six_digit_hex_color(color) {
+                    return Err(AppError::validation(format!(
+                        "高亮规则{label}格式无效，请使用 #RRGGBB 六位十六进制颜色"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
 pub struct CustomTerminalTheme {
     pub background: Option<String>,
     pub foreground: Option<String>,
@@ -125,6 +182,10 @@ pub struct AppSettings {
     pub custom_theme: Option<CustomTerminalTheme>,
     pub terminal_priority_shortcuts: bool,
     pub shortcuts: ShortcutBindings,
+    pub highlight_rules: Vec<TerminalHighlightRule>,
+    pub bell_notification_enabled: bool,
+    pub long_task_notification_enabled: bool,
+    pub long_task_threshold_seconds: u32,
     pub confirm_close_session: bool,
     pub connection_timeout_seconds: u64,
     pub keepalive_enabled: bool,
@@ -158,6 +219,10 @@ impl Default for AppSettings {
             custom_theme: None,
             terminal_priority_shortcuts: true,
             shortcuts: ShortcutBindings::default(),
+            highlight_rules: Vec::new(),
+            bell_notification_enabled: true,
+            long_task_notification_enabled: true,
+            long_task_threshold_seconds: 15,
             confirm_close_session: true,
             connection_timeout_seconds: 15,
             keepalive_enabled: true,
@@ -209,6 +274,19 @@ impl AppSettings {
             custom_theme.validate()?;
         }
         self.shortcuts.validate()?;
+        if self.highlight_rules.len() > 50 {
+            return Err(AppError::validation("终端高亮规则最多支持 50 条"));
+        }
+        let mut seen_rule_ids = std::collections::HashSet::new();
+        for rule in &self.highlight_rules {
+            rule.validate()?;
+            if !seen_rule_ids.insert(rule.id.trim().to_owned()) {
+                return Err(AppError::validation("存在重复的高亮规则 ID"));
+            }
+        }
+        if !(3..=3600).contains(&self.long_task_threshold_seconds) {
+            return Err(AppError::validation("长任务提醒阈值必须为 3～3600 秒"));
+        }
         if !(5..=60).contains(&self.connection_timeout_seconds) {
             return Err(AppError::validation("连接超时必须为 5～60 秒"));
         }
@@ -369,6 +447,13 @@ fn is_valid_hex_color(value: &str) -> bool {
     matches!(hex.len(), 3 | 6 | 8) && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+fn is_valid_six_digit_hex_color(value: &str) -> bool {
+    let Some(hex) = value.strip_prefix('#') else {
+        return false;
+    };
+    hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn canonicalize_shortcut(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().count() > 40 {
@@ -460,7 +545,9 @@ fn is_reserved_shell_shortcut(canonical: &str) -> bool {
 mod tests {
     use std::fs;
 
-    use super::{AppSettings, CustomTerminalTheme, SettingsStore, ShortcutBindings};
+    use super::{
+        AppSettings, CustomTerminalTheme, SettingsStore, ShortcutBindings, TerminalHighlightRule,
+    };
     #[test]
     fn validates_boundaries() {
         let mut settings = AppSettings {
@@ -615,6 +702,42 @@ mod tests {
         settings.external_editor_command = "code\n--wait".to_owned();
         assert!(settings.validate().is_err());
         settings.external_editor_command = "code".to_owned();
+        assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn validates_highlight_rules_and_notification_thresholds() {
+        let mut settings = AppSettings::default();
+        assert!(settings.bell_notification_enabled);
+        assert!(settings.long_task_notification_enabled);
+        assert_eq!(settings.long_task_threshold_seconds, 15);
+        assert!(settings.highlight_rules.is_empty());
+
+        settings.highlight_rules.push(TerminalHighlightRule {
+            id: "err-rule".to_owned(),
+            name: "Error".to_owned(),
+            pattern: "ERROR|FATAL".to_owned(),
+            is_regex: true,
+            case_sensitive: false,
+            foreground: Some("#fb7185".to_owned()),
+            background: None,
+            enabled: true,
+        });
+        assert!(settings.validate().is_ok());
+
+        settings.highlight_rules[0].foreground = Some("#f00".to_owned());
+        assert!(settings.validate().is_err());
+
+        settings.highlight_rules[0].foreground = None;
+        settings.highlight_rules[0].background = None;
+        assert!(settings.validate().is_err());
+
+        settings.highlight_rules[0].foreground = Some("#fb7185".to_owned());
+        settings.long_task_threshold_seconds = 2;
+        assert!(settings.validate().is_err());
+        settings.long_task_threshold_seconds = 3601;
+        assert!(settings.validate().is_err());
+        settings.long_task_threshold_seconds = 30;
         assert!(settings.validate().is_ok());
     }
 }

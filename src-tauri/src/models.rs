@@ -191,9 +191,15 @@ pub struct RemoteTextFile {
 pub struct ServerMetricsSnapshot {
     pub session_id: String,
     pub captured_at: String,
+    pub platform: String,
     pub uptime_seconds: Option<u64>,
     pub load: Option<[f64; 3]>,
     pub memory: Option<MetricMemory>,
+    pub system: Option<MetricSystemInfo>,
+    pub cpu: Option<MetricCpu>,
+    pub disks: Vec<MetricDisk>,
+    pub disk_io: Option<MetricDiskIo>,
+    pub networks: Vec<MetricNetworkInterface>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -202,6 +208,204 @@ pub struct MetricMemory {
     pub total: u64,
     pub used: u64,
     pub available: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetricSystemInfo {
+    pub hostname: Option<String>,
+    pub os_name: Option<String>,
+    pub kernel: Option<String>,
+    pub arch: Option<String>,
+    pub ip_addresses: Vec<String>,
+    pub cpu_cores: Option<u32>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetricCpu {
+    pub total_percent: f64,
+    pub core_percents: Vec<f64>,
+    pub user_percent: Option<f64>,
+    pub system_percent: Option<f64>,
+    pub iowait_percent: Option<f64>,
+    pub sample_mode: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetricDisk {
+    pub mount_point: String,
+    pub filesystem: String,
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub available_bytes: u64,
+    pub usage_percent: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetricDiskIo {
+    pub read_bytes_per_sec: f64,
+    pub write_bytes_per_sec: f64,
+    pub total_read_bytes: u64,
+    pub total_write_bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetricNetworkInterface {
+    pub name: String,
+    pub rx_bytes_per_sec: f64,
+    pub tx_bytes_per_sec: f64,
+    pub total_rx_bytes: u64,
+    pub total_tx_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum ProcessSignal {
+    Term,
+    Kill,
+    Hup,
+    Int,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteProcessEntry {
+    pub pid: u32,
+    pub ppid: Option<u32>,
+    pub user: String,
+    pub cpu_percent: f64,
+    pub memory_percent: f64,
+    pub rss_bytes: u64,
+    pub state: String,
+    pub command: String,
+    pub args: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteProcessList {
+    pub session_id: String,
+    pub captured_at: String,
+    pub total_count: usize,
+    pub processes: Vec<RemoteProcessEntry>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionLogFormat {
+    PlainText,
+    AsciinemaCast,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartSessionLogRequest {
+    pub session_id: String,
+    pub format: SessionLogFormat,
+    pub path: String,
+    pub strip_ansi: Option<bool>,
+    pub columns: Option<u16>,
+    pub rows: Option<u16>,
+    pub title: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLogStatus {
+    pub session_id: String,
+    pub format: SessionLogFormat,
+    pub path: String,
+    pub active: bool,
+    pub strip_ansi: bool,
+    pub started_at: String,
+    pub bytes_written: u64,
+    pub event_count: u64,
+    pub dropped_chunks: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScrollbackExportSummary {
+    pub path: String,
+    pub bytes_written: u64,
+    pub line_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CastRecordingHeader {
+    pub version: u16,
+    pub width: u16,
+    pub height: u16,
+    pub timestamp: Option<i64>,
+    pub title: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CastRecordingEvent {
+    pub time: f64,
+    pub kind: String,
+    pub data: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CastRecordingData {
+    pub path: String,
+    pub header: CastRecordingHeader,
+    pub duration_seconds: f64,
+    pub events: Vec<CastRecordingEvent>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum RemoteExecStatus {
+    Succeeded,
+    Failed,
+    TimedOut,
+    Disconnected,
+    Unsupported,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchExecRequest {
+    pub operation_id: String,
+    pub session_ids: Vec<String>,
+    pub command: String,
+    pub timeout_seconds: Option<u64>,
+    pub max_output_bytes: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteExecHostResult {
+    pub session_id: String,
+    pub status: RemoteExecStatus,
+    pub exit_code: Option<u32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub truncated: bool,
+    pub duration_ms: u64,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchExecResult {
+    pub operation_id: String,
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub duration_ms: u64,
+    pub results: Vec<RemoteExecHostResult>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]

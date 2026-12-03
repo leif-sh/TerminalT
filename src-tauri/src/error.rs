@@ -262,6 +262,30 @@ impl AppError {
         Self::new(code, "sftp-watch", message, Some(details.into()), retryable)
     }
 
+    pub fn monitor(
+        code: &'static str,
+        message: impl Into<String>,
+        details: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        Self::new(code, "monitor", message, Some(details.into()), retryable)
+    }
+
+    pub fn session_log(
+        code: &'static str,
+        message: impl Into<String>,
+        details: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        Self::new(
+            code,
+            "session-log",
+            message,
+            Some(details.into()),
+            retryable,
+        )
+    }
+
     fn new(
         code: &'static str,
         category: &'static str,

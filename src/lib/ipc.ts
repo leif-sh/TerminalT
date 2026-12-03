@@ -33,7 +33,21 @@ import type {
 } from '../domain/connection/types'
 import type { TerminalSettings } from '../domain/terminal/settings'
 import type { WorkspaceSnapshot } from '../domain/workspace/types'
-import type { QuickCommandSnapshot, RemoteTextFile, ServerMetricsSnapshot } from '../domain/operations/types'
+import type {
+  BatchExecRequest,
+  BatchExecResult,
+  CastRecordingData,
+  ProcessSignal,
+  QuickCommandSnapshot,
+  QuickCommandTransferSummary,
+  RemoteProcessList,
+  RemoteTextFile,
+  ScrollbackExportSummary,
+  ServerMetricsSnapshot,
+  SessionLogFormat,
+  SessionLogStatus,
+  StartSessionLogRequest,
+} from '../domain/operations/types'
 import type {
   LocalDirectoryListing,
   RemoteDirectoryListing,
@@ -167,7 +181,7 @@ export async function saveWorkspace(snapshot: WorkspaceSnapshot): Promise<void> 
 }
 
 export async function loadQuickCommands(): Promise<QuickCommandSnapshot> {
-  if (!isTauriRuntime()) return JSON.parse(localStorage.getItem('terminalt-quick-commands-v1') ?? '{"schemaVersion":1,"groups":[{"id":"default","name":"常用命令"}],"commands":[]}') as QuickCommandSnapshot
+  if (!isTauriRuntime()) return JSON.parse(localStorage.getItem('terminalt-quick-commands-v1') ?? '{"schemaVersion":2,"groups":[{"id":"default","name":"常用命令"}],"commands":[]}') as QuickCommandSnapshot
   return invoke<QuickCommandSnapshot>('load_quick_commands')
 }
 
@@ -176,9 +190,154 @@ export async function saveQuickCommands(snapshot: QuickCommandSnapshot): Promise
   return invoke<QuickCommandSnapshot>('save_quick_commands', { snapshot })
 }
 
+export async function exportQuickCommands(path: string): Promise<QuickCommandTransferSummary> {
+  if (!isTauriRuntime()) {
+    const snap = await loadQuickCommands()
+    return { groups: snap.groups.length, commands: snap.commands.length, path }
+  }
+  return invoke<QuickCommandTransferSummary>('export_quick_commands', { path })
+}
+
+export async function importQuickCommands(path: string, replace = false): Promise<QuickCommandTransferSummary> {
+  if (!isTauriRuntime()) {
+    const snap = await loadQuickCommands()
+    return { groups: snap.groups.length, commands: snap.commands.length, path }
+  }
+  return invoke<QuickCommandTransferSummary>('import_quick_commands', { path, replace })
+}
+
 export async function collectServerMetrics(sessionId: string): Promise<ServerMetricsSnapshot> {
-  if (!isTauriRuntime()) return { sessionId, capturedAt: new Date().toISOString(), uptimeSeconds: 86423, load: [0.18, 0.24, 0.21], memory: { total: 8_589_934_592, used: 3_221_225_472, available: 5_368_709_120 } }
+  if (!isTauriRuntime()) {
+    return {
+      sessionId,
+      capturedAt: new Date().toISOString(),
+      platform: 'linux',
+      uptimeSeconds: 86423,
+      load: [0.18, 0.24, 0.21],
+      memory: { total: 8_589_934_592, used: 3_221_225_472, available: 5_368_709_120 },
+      system: {
+        hostname: 'preview-node-01',
+        osName: 'Ubuntu 24.04 LTS',
+        kernel: '6.8.0-generic',
+        arch: 'x86_64',
+        ipAddresses: ['10.24.1.18'],
+        cpuCores: 4,
+      },
+      cpu: {
+        totalPercent: 22.4,
+        corePercents: [28.0, 18.5, 24.2, 18.9],
+        userPercent: 16.2,
+        systemPercent: 5.4,
+        iowaitPercent: 0.8,
+        sampleMode: 'delta',
+      },
+      disks: [
+        { mountPoint: '/', filesystem: '/dev/vda1', totalBytes: 107_374_182_400, usedBytes: 42_949_672_960, availableBytes: 64_424_509_440, usagePercent: 40.0 },
+      ],
+      diskIo: { readBytesPerSec: 128_000, writeBytesPerSec: 64_000, totalReadBytes: 1_048_576_000, totalWriteBytes: 524_288_000 },
+      networks: [
+        { name: 'eth0', rxBytesPerSec: 512_000, txBytesPerSec: 196_000, totalRxBytes: 8_589_934_592, totalTxBytes: 3_221_225_472 },
+      ],
+    }
+  }
   return invoke<ServerMetricsSnapshot>('collect_server_metrics', { sessionId })
+}
+
+export async function listRemoteProcesses(sessionId: string, limit = 100): Promise<RemoteProcessList> {
+  if (!isTauriRuntime()) {
+    return {
+      sessionId,
+      capturedAt: new Date().toISOString(),
+      totalCount: 2,
+      processes: [
+        { pid: 1420, ppid: 1, user: 'deploy', cpuPercent: 12.4, memoryPercent: 3.1, rssBytes: 134_217_728, state: 'S', command: 'node', args: 'node server.js' },
+        { pid: 980, ppid: 1, user: 'postgres', cpuPercent: 4.2, memoryPercent: 6.4, rssBytes: 268_435_456, state: 'S', command: 'postgres', args: 'postgres -D /var/lib/postgresql' },
+      ],
+    }
+  }
+  return invoke<RemoteProcessList>('list_remote_processes', { sessionId, limit })
+}
+
+export async function signalRemoteProcess(sessionId: string, pid: number, signal: ProcessSignal): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke('signal_remote_process', { sessionId, pid, signal })
+}
+
+export async function batchExecRemoteCommands(request: BatchExecRequest): Promise<BatchExecResult> {
+  if (!isTauriRuntime()) {
+    const results = request.sessionIds.map((sessionId) => ({
+      sessionId,
+      status: 'succeeded' as const,
+      exitCode: 0,
+      stdout: `preview-ok: ${request.command}\n`,
+      stderr: '',
+      truncated: false,
+      durationMs: 42,
+    }))
+    return { operationId: request.operationId, total: results.length, succeeded: results.length, failed: 0, durationMs: 45, results }
+  }
+  return invoke<BatchExecResult>('batch_exec_remote_commands', { request })
+}
+
+export async function startSessionLog(request: StartSessionLogRequest): Promise<SessionLogStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      sessionId: request.sessionId,
+      format: request.format,
+      path: request.path,
+      active: true,
+      stripAnsi: request.stripAnsi ?? true,
+      startedAt: new Date().toISOString(),
+      bytesWritten: 0,
+      eventCount: 0,
+      droppedChunks: 0,
+    }
+  }
+  return invoke<SessionLogStatus>('start_session_log', { request })
+}
+
+export async function stopSessionLog(sessionId: string, format: SessionLogFormat): Promise<SessionLogStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      sessionId,
+      format,
+      path: 'preview.log',
+      active: false,
+      stripAnsi: true,
+      startedAt: new Date().toISOString(),
+      bytesWritten: 0,
+      eventCount: 0,
+      droppedChunks: 0,
+    }
+  }
+  return invoke<SessionLogStatus>('stop_session_log', { sessionId, format })
+}
+
+export async function listSessionLogs(sessionId?: string): Promise<SessionLogStatus[]> {
+  if (!isTauriRuntime()) return []
+  return invoke<SessionLogStatus[]>('list_session_logs', { sessionId: sessionId ?? null })
+}
+
+export async function exportSessionScrollback(path: string, content: string): Promise<ScrollbackExportSummary> {
+  if (!isTauriRuntime()) {
+    return { path, bytesWritten: content.length, lineCount: content.split('\n').length }
+  }
+  return invoke<ScrollbackExportSummary>('export_session_scrollback', { path, content })
+}
+
+export async function readCastRecording(path: string): Promise<CastRecordingData> {
+  if (!isTauriRuntime()) {
+    return {
+      path,
+      header: { version: 2, width: 80, height: 24, title: 'Preview Recording' },
+      durationSeconds: 1.5,
+      events: [
+        { time: 0.1, kind: 'o', data: '\u001b[32mPreview cast playback\u001b[0m\r\n' },
+        { time: 1.5, kind: 'o', data: '$ uname -a\r\nLinux preview 6.8.0\r\n' },
+      ],
+    }
+  }
+  return invoke<CastRecordingData>('read_cast_recording', { path })
 }
 export async function readRemoteText(sessionId: string, path: string): Promise<RemoteTextFile> {
   if (!isTauriRuntime()) {
