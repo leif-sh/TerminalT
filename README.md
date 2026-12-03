@@ -2,7 +2,7 @@
 
 TerminalT 是一个本地优先的 Windows 桌面 SSH 客户端，基于 Tauri 2、React 19、TypeScript 和 Rust 开发。
 
-当前已完成阶段 0～15。应用支持安全 SSH 连接与本地 ConPTY 终端（PowerShell / CMD / Git Bash / WSL 探测、混排分屏与自定义配置）、SSH 进阶协议扩展（Agent 转发、启动命令、`TERM` 与环境变量、GBK/GB18030 编码、密钥生成与 SFTP 公钥部署、算法与压缩策略）、Schema v4 连接资产升级（嵌套树形分组与拖拽移动、标签收藏与批量操作、共享凭据模板与 `~/.ssh/config` 显式导入）、多标签与分屏工作区、WebGL/Unicode11 终端、可配置快捷键与全局命令面板（`Ctrl+K`）、SFTP 文件传输与远程文本编辑、代理/多跳/SSH 隧道、快速命令与基础监控、密码/私钥/Keyboard-Interactive/Windows OpenSSH Agent 认证、统一设置、版本化导入导出、脱敏诊断日志及签名自动更新。
+当前已完成阶段 0～16。应用支持安全 SSH 连接与本地 ConPTY 终端（PowerShell / CMD / Git Bash / WSL 探测、混排分屏与自定义配置）、SSH 进阶协议扩展（Agent 转发、启动命令、`TERM` 与环境变量、GBK/GB18030 编码、密钥生成与 SFTP 公钥部署、算法与压缩策略）、Schema v4 连接资产升级（嵌套树形分组与拖拽移动、标签收藏与批量操作、共享凭据模板与 `~/.ssh/config` 显式导入）、多标签与分屏工作区、WebGL/Unicode11 终端、可配置快捷键与全局命令面板（`Ctrl+K`）、SFTP 深度工作流（传输单任务/批量暂停恢复、`.part` 断点续传、交互式冲突确认、动态并发/带宽限速、双栏本地浏览与互拖、Follow Terminal CWD、持久化书签与过滤排序、符号链接与归属修改）、现代远程编辑器（CodeMirror 6 语法高亮/查找替换/大文件只读预览/编码换行切换，以及带远端冲突检测的外部编辑器联动同步）、代理/多跳/SSH 隧道、快速命令与基础监控、密码/私钥/Keyboard-Interactive/Windows OpenSSH Agent 认证、统一设置、版本化导入导出、脱敏诊断日志及签名自动更新。
 
 ## 本地开发
 
@@ -58,3 +58,6 @@ npm run release:audit
 - [阶段 15 开发文档](./docs/development-stages/STAGE_15_SSH_ADVANCED_AND_ASSETS.md)
 - [阶段 15 架构说明](./docs/architecture/STAGE_15_SSH_ADVANCED_AND_ASSETS.md)
 - [阶段 15 验收记录](./docs/testing/STAGE_15_ACCEPTANCE.md)
+- [阶段 16 开发文档](./docs/development-stages/STAGE_16_SFTP_WORKFLOW_AND_EDITOR.md)
+- [阶段 16 架构说明](./docs/architecture/STAGE_16_SFTP_WORKFLOW_AND_EDITOR.md)
+- [阶段 16 验收记录](./docs/testing/STAGE_16_ACCEPTANCE.md)

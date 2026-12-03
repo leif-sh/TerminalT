@@ -4,7 +4,19 @@ export interface QuickCommandGroup { id: string; name: string }
 export interface QuickCommandSnapshot { schemaVersion: number; groups: QuickCommandGroup[]; commands: QuickCommand[] }
 export interface CommandRenderResult { text: string; secretValues: string[] }
 export interface ServerMetricsSnapshot { sessionId: string; capturedAt: string; uptimeSeconds?: number; load?: [number, number, number]; memory?: { total: number; used: number; available: number } }
-export interface RemoteTextFile { path: string; content: string; size: number; modifiedAt?: string; permissionMode?: number; version: string }
+export interface RemoteTextFile {
+  path: string
+  content: string
+  size: number
+  totalSize: number
+  truncated: boolean
+  readOnly: boolean
+  lineEnding: 'lf' | 'crlf' | 'mixed'
+  encoding: 'utf-8' | 'utf-8-bom'
+  modifiedAt?: string
+  permissionMode?: number
+  version: string
+}
 
 export function renderQuickCommand(command: QuickCommand, values: Record<string, string>): CommandRenderResult {
   const declared = new Map(command.parameters.map((parameter) => [parameter.key, parameter]))

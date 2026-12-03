@@ -46,6 +46,7 @@ interface WorkspaceViewProps {
 
 export function WorkspaceView(props: WorkspaceViewProps) {
   const [sftpPanes, setSftpPanes] = useState<Set<string>>(() => new Set())
+  const [remoteCwdBySession, setRemoteCwdBySession] = useState<Record<string, string>>({})
   const [boundaryNotice, setBoundaryNotice] = useState<string>()
   const seenSessionsByPane = useRef<Record<string, string>>({})
   const [draggedTabId, setDraggedTabId] = useState<string>()
@@ -166,13 +167,26 @@ export function WorkspaceView(props: WorkspaceViewProps) {
           const session = props.sessions.find((candidate) => candidate.id === sessionId)
           if (!session || session.backend === 'localPty') return null
           const visible = tab.id === activeTab?.id && leaf.id === tab.activePaneId && sftpPanes.has(leaf.id)
-          return <SftpPanel key={`${leaf.id}:${session.id}`} session={session} visible={visible} onClose={() => setSftpPanes((current) => { const next = new Set(current); next.delete(leaf.id); return next })} defaultDownloadDirectory={props.settings.defaultDownloadDirectory} />
+          return <SftpPanel
+            key={`${leaf.id}:${session.id}`}
+            session={session}
+            visible={visible}
+            onClose={() => setSftpPanes((current) => { const next = new Set(current); next.delete(leaf.id); return next })}
+            defaultDownloadDirectory={props.settings.defaultDownloadDirectory}
+            defaultBandwidthLimitKbps={props.settings.transferBandwidthLimitKbps}
+            transferMaxConcurrency={props.settings.transferMaxConcurrency}
+            connectionId={leaf.sessionRef?.connectionId}
+            terminalCwd={remoteCwdBySession[session.id]}
+          />
         }))}
         {!activeTab ? <EmptyWorkspace detectedLocalShells={props.detectedLocalShells} onNewConnection={props.onNewConnection} onStartLocalSession={props.onStartLocalSession} /> : props.tabs.map((tab) => (
           <div className="workspace-tab-surface" hidden={tab.id !== activeTab.id} key={tab.id}>
             <PaneTree
               node={tab.root} tab={tab} {...props}
               activePaneId={tab.activePaneId}
+              onRemoteCwdChange={(sessionId, path) => setRemoteCwdBySession((current) => (
+                current[sessionId] === path ? current : { ...current, [sessionId]: path }
+              ))}
             />
           </div>
         ))}
@@ -187,6 +201,7 @@ interface PaneTreeProps extends WorkspaceViewProps {
   node: PaneNode
   tab: WorkspaceTab
   activePaneId: string
+  onRemoteCwdChange: (sessionId: string, path: string) => void
 }
 
 function PaneTree(props: PaneTreeProps) {
@@ -214,7 +229,14 @@ function PaneTree(props: PaneTreeProps) {
         </header>
         <div className="pane-content">
           {session ? <>
-            <TerminalView session={session} active={active} settings={props.settings} onReconnect={() => props.onReconnectSession(session.id)} onCancelAutoReconnect={() => props.onCancelAutoReconnect(session.id)} />
+            <TerminalView
+              session={session}
+              active={active}
+              settings={props.settings}
+              onReconnect={() => props.onReconnectSession(session.id)}
+              onCancelAutoReconnect={() => props.onCancelAutoReconnect(session.id)}
+              onRemoteCwdChange={(path) => props.onRemoteCwdChange(session.id, path)}
+            />
           </> : (
             <div className="pane-placeholder">
               <span className="pane-placeholder-icon"><Icon name={node.sessionRef && !isLocal ? 'connection' : 'terminal'} /></span>

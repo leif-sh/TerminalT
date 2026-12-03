@@ -133,6 +133,9 @@ pub struct AppSettings {
     pub auto_reconnect_max_attempts: u8,
     pub auto_reconnect_base_delay_seconds: u8,
     pub default_download_directory: String,
+    pub transfer_max_concurrency: u8,
+    pub transfer_bandwidth_limit_kbps: u64,
+    pub external_editor_command: String,
     pub check_updates_on_startup: bool,
     pub last_update_check_at: Option<String>,
     pub last_update_check_result: Option<String>,
@@ -163,6 +166,9 @@ impl Default for AppSettings {
             auto_reconnect_max_attempts: 3,
             auto_reconnect_base_delay_seconds: 2,
             default_download_directory: String::new(),
+            transfer_max_concurrency: 3,
+            transfer_bandwidth_limit_kbps: 0,
+            external_editor_command: String::new(),
             check_updates_on_startup: true,
             last_update_check_at: None,
             last_update_check_result: None,
@@ -213,6 +219,19 @@ impl AppSettings {
             || !(1..=30).contains(&self.auto_reconnect_base_delay_seconds)
         {
             return Err(AppError::validation("自动重连次数或退避间隔无效"));
+        }
+        if !(1..=8).contains(&self.transfer_max_concurrency) {
+            return Err(AppError::validation("SFTP 最大并发传输数必须为 1～8"));
+        }
+        if self.transfer_bandwidth_limit_kbps > 1_000_000 {
+            return Err(AppError::validation(
+                "SFTP 单任务限速不能超过 1,000,000 KB/s",
+            ));
+        }
+        if self.external_editor_command.chars().count() > 512
+            || self.external_editor_command.contains(['\r', '\n', '\0'])
+        {
+            return Err(AppError::validation("外部编辑器命令无效或超过 512 个字符"));
         }
         if self
             .last_update_check_at
@@ -574,5 +593,28 @@ mod tests {
             .load(directory.path())
             .is_err());
         assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn validates_transfer_and_external_editor_settings() {
+        let mut settings = AppSettings::default();
+        assert_eq!(settings.transfer_max_concurrency, 3);
+        assert_eq!(settings.transfer_bandwidth_limit_kbps, 0);
+        assert!(settings.validate().is_ok());
+
+        settings.transfer_max_concurrency = 0;
+        assert!(settings.validate().is_err());
+        settings.transfer_max_concurrency = 9;
+        assert!(settings.validate().is_err());
+        settings.transfer_max_concurrency = 4;
+
+        settings.transfer_bandwidth_limit_kbps = 1_000_001;
+        assert!(settings.validate().is_err());
+        settings.transfer_bandwidth_limit_kbps = 2048;
+
+        settings.external_editor_command = "code\n--wait".to_owned();
+        assert!(settings.validate().is_err());
+        settings.external_editor_command = "code".to_owned();
+        assert!(settings.validate().is_ok());
     }
 }

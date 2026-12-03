@@ -751,3 +751,82 @@
 .import-badge { padding: 1px 6px; border: 1px solid rgba(82, 124, 178, .35); border-radius: 4px; color: #9fc0ea; background: rgba(24, 59, 108, .35); font-size: 9px; }
 .import-badge.warn { border-color: rgba(245, 158, 11, .45); color: #fcd34d; background: rgba(112, 75, 16, .35); }
 .import-badge.danger { border-color: rgba(251, 113, 133, .45); color: #fda4af; background: rgba(116, 31, 47, .35); }
+
+/* Stage 16: SFTP Deep Workflow & Modern Remote Editor */
+.sftp-panel.dual { width: min(740px, 68vw); min-width: 460px; }
+.sftp-tool-pill { width: auto !important; height: 24px !important; padding: 0 8px !important; border: 1px solid rgba(65, 111, 170, .3) !important; border-radius: 6px; color: #7e96b4 !important; background: rgba(6, 17, 31, .8) !important; font-size: 9px; white-space: nowrap; }
+.sftp-tool-pill.active { color: #d6e7ff !important; border-color: #4f8cff !important; background: rgba(34, 83, 155, .42) !important; }
+.sftp-filter-bar { display: flex; align-items: center; gap: 5px; padding: 5px 9px; border-bottom: 1px solid rgba(62, 102, 153, .18); background: rgba(4, 12, 22, .65); }
+.sftp-filter-bar input { min-width: 0; flex: 1; height: 26px; border: 1px solid rgba(65, 111, 170, .28); border-radius: 5px; padding: 0 7px; color: #c9d8e9; background: #040a14; font-size: 10px; outline: 0; }
+.sftp-filter-bar input:focus { border-color: #3475d6; }
+.sftp-filter-bar select, .sftp-filter-bar button { height: 26px; border: 1px solid rgba(65, 111, 170, .28); border-radius: 5px; padding: 0 6px; color: #9db0c7; background: #07111f; font-size: 9px; cursor: pointer; }
+.sftp-bookmarks-drawer { display: grid; gap: 6px; padding: 8px 10px; border-bottom: 1px solid rgba(62, 102, 153, .28); background: #050f1d; }
+.sftp-bookmarks-drawer form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.sftp-bookmarks-drawer form input[type="text"], .sftp-bookmarks-drawer form input:not([type]) { min-width: 120px; flex: 1; height: 27px; border: 1px solid rgba(65, 111, 170, .34); border-radius: 5px; padding: 0 8px; color: #d4e2f3; background: #030a14; font-size: 10px; }
+.sftp-bookmarks-drawer form label { display: flex; align-items: center; gap: 4px; color: #849ab5; font-size: 9px; }
+.sftp-bookmarks-drawer form button { height: 27px; border: 1px solid #326ecb; border-radius: 5px; padding: 0 10px; color: #e2eeff; background: #1957ba; font-size: 9px; cursor: pointer; }
+.sftp-bookmarks-list { display: flex; flex-wrap: wrap; gap: 5px; max-height: 110px; overflow-y: auto; }
+.sftp-bookmarks-empty { color: #647b96; font-size: 9px; }
+.sftp-bookmark-chip { display: inline-flex; align-items: center; border: 1px solid rgba(65, 111, 170, .3); border-radius: 6px; background: rgba(13, 31, 56, .6); overflow: hidden; max-width: 100%; }
+.sftp-bookmark-chip button { border: 0; background: transparent; color: #b7cae2; padding: 4px 7px; cursor: pointer; text-align: left; display: grid; gap: 1px; min-width: 0; }
+.sftp-bookmark-chip button strong { font-size: 9px; color: #d9e6f7; }
+.sftp-bookmark-chip button small { font: 8px Consolas, monospace; color: #6f89a8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 170px; }
+.sftp-bookmark-chip > button:last-child { color: #7e94b0; padding: 4px 6px; border-left: 1px solid rgba(65, 111, 170, .2); }
+.sftp-bookmark-chip > button:last-child:hover { color: #fda4af; }
+.sftp-inline-notice { padding: 5px 10px; border-bottom: 1px solid rgba(50, 215, 168, .25); color: #6ee7c6; background: rgba(16, 62, 50, .32); font-size: 9px; }
+.sftp-watches-bar { display: grid; gap: 4px; padding: 6px 8px; border-bottom: 1px solid rgba(62, 102, 153, .24); background: rgba(7, 20, 38, .85); max-height: 120px; overflow-y: auto; }
+.sftp-watch-item { display: grid; gap: 3px; padding: 5px 7px; border: 1px solid rgba(65, 111, 170, .26); border-radius: 6px; background: rgba(4, 12, 24, .75); font-size: 9px; }
+.sftp-watch-item.status-conflict { border-color: rgba(251, 113, 133, .45); background: rgba(65, 18, 30, .42); }
+.sftp-watch-item.status-synced { border-color: rgba(50, 215, 168, .35); }
+.sftp-watch-item > div:first-child { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.sftp-watch-item strong { color: #d5e3f4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sftp-watch-item span { color: #83a8d8; font-size: 8px; }
+.sftp-watch-item small { color: #7e95b0; font-size: 8px; }
+.sftp-watch-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+.sftp-watch-actions button { height: 22px; border: 1px solid rgba(65, 111, 170, .34); border-radius: 4px; padding: 0 7px; color: #b7cde8; background: rgba(16, 40, 70, .6); font-size: 8px; cursor: pointer; }
+.sftp-watch-actions button.danger { color: #fda4af; border-color: rgba(251, 113, 133, .45); background: rgba(112, 28, 44, .5); }
+
+.sftp-pane-single { min-height: 0; flex: 1; display: flex; flex-direction: column; }
+.sftp-panes-split { min-height: 0; flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); }
+.sftp-local-pane, .sftp-remote-pane { position: relative; min-width: 0; min-height: 0; flex: 1; display: flex; flex-direction: column; }
+.sftp-local-pane { border-right: 1px solid rgba(62, 102, 153, .28); background: rgba(4, 11, 21, .72); }
+.sftp-local-pane.drag-over { outline: 1px dashed #32d7a8; outline-offset: -3px; }
+.sftp-subpane-title { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 9px; border-bottom: 1px solid rgba(62, 102, 153, .2); background: rgba(8, 22, 40, .7); font-size: 9px; }
+.sftp-subpane-title strong { color: #cde0f5; }
+.sftp-subpane-title span { color: #6f88a6; font: 8px Consolas, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sftp-subpane-title > div { display: flex; gap: 4px; }
+.sftp-subpane-title button { height: 22px; border: 1px solid rgba(65, 111, 170, .32); border-radius: 4px; padding: 0 7px; color: #9ec0ea; background: rgba(18, 43, 74, .6); font-size: 8px; cursor: pointer; }
+.sftp-subpane-title button:disabled { opacity: .4; cursor: default; }
+.sftp-pane-drop-hint { position: absolute; inset: 40px 8px 8px; display: grid; place-items: center; border: 1px dashed #32d7a8; border-radius: 8px; color: #7ae5c5; background: rgba(6, 29, 28, .88); font-size: 10px; pointer-events: none; z-index: 6; }
+.sftp-quick-download-drop { margin: 4px 8px; padding: 8px; border: 1px dashed #32d7a8; border-radius: 7px; color: #7ae5c5; background: rgba(11, 44, 39, .55); text-align: center; font-size: 9px; }
+
+.transfer-header-controls { display: flex; align-items: center; gap: 6px; }
+.transfer-header-controls label { display: inline-flex; align-items: center; gap: 3px; color: #7188a5; font-size: 8px; }
+.transfer-header-controls select { height: 20px; border: 1px solid rgba(65, 111, 170, .34); border-radius: 4px; color: #b7cde8; background: #040c18; font-size: 8px; }
+.transfer-task-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; margin-top: 2px; }
+.transfer-task .transfer-task-controls button { position: static; padding: 2px 6px; border: 1px solid rgba(65, 111, 170, .3); border-radius: 4px; background: rgba(17, 40, 69, .55); color: #9fc0ea; font-size: 8px; }
+.transfer-speed-limit { margin-right: auto; display: inline-flex; align-items: center; gap: 4px; color: #7188a5; font-size: 8px; }
+.transfer-speed-limit input { width: 62px; height: 20px; border: 1px solid rgba(65, 111, 170, .32); border-radius: 4px; padding: 0 4px; color: #c7d8ec; background: #030a14; font: 8px Consolas, monospace; }
+.transfer-status-paused { color: #fbbf24 !important; }
+.transfer-status-waiting-conflict { color: #fda4af !important; }
+.sftp-conflict-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+
+.remote-code-editor { grid-template-rows: auto auto minmax(0, 1fr) 48px; }
+.remote-editor-header-actions { display: flex; align-items: center; gap: 6px; }
+.remote-editor-header-actions button { height: 28px; border: 1px solid rgba(65, 111, 170, .36); border-radius: 6px; padding: 0 10px; color: #a7c3e6; background: rgba(16, 40, 70, .55); font-size: 10px; cursor: pointer; }
+.remote-editor-header-actions button.close-x { width: 28px; padding: 0; border: 0; background: transparent; font-size: 18px; }
+.remote-editor-readonly-banner { padding: 7px 14px; border-bottom: 1px solid rgba(251, 191, 36, .35); color: #fcd34d; background: rgba(94, 62, 10, .35); font-size: 10px; }
+.remote-codemirror-host { min-width: 0; min-height: 0; overflow: hidden; }
+.remote-editor-status { margin-right: auto; color: #7d94b0; font-size: 9px; }
+.remote-editor-badges { display: inline-flex; align-items: center; gap: 5px; margin-right: 6px; }
+.editor-pill { padding: 3px 7px; border: 1px solid rgba(65, 111, 170, .32); border-radius: 5px; color: #9eb6d4; background: rgba(12, 30, 54, .7); font: 9px Consolas, monospace; }
+.editor-pill.interactive { cursor: pointer; color: #b7d2f5; }
+.editor-pill.interactive:disabled { opacity: .5; cursor: default; }
+.remote-editor footer button.primary-save { color: #eaf2ff; border-color: #326ecb; background: #1957ba; }
+.remote-editor footer button:disabled { opacity: .45; cursor: default; }
+
+@media (max-width: 960px) {
+  .sftp-panel.dual { width: min(560px, 78vw); min-width: 360px; }
+  .sftp-panes-split { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); }
+  .sftp-local-pane { border-right: 0; border-bottom: 1px solid rgba(62, 102, 153, .28); }
+}

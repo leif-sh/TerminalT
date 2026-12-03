@@ -34,7 +34,21 @@ import type {
 import type { TerminalSettings } from '../domain/terminal/settings'
 import type { WorkspaceSnapshot } from '../domain/workspace/types'
 import type { QuickCommandSnapshot, RemoteTextFile, ServerMetricsSnapshot } from '../domain/operations/types'
-import type { RemoteDirectoryListing, TransferConflictPolicy, TransferDirection, TransferProgressPayload, TransferTask } from '../domain/sftp/types'
+import type {
+  LocalDirectoryListing,
+  RemoteDirectoryListing,
+  RemoteWatchConflictAction,
+  RemoteWatchEntry,
+  RemoteWatchStatusPayload,
+  SaveSftpBookmarkRequest,
+  SftpBookmark,
+  TransferConflictPolicy,
+  TransferConflictPromptPayload,
+  TransferConflictResponse,
+  TransferDirection,
+  TransferProgressPayload,
+  TransferTask,
+} from '../domain/sftp/types'
 import type { SaveTunnelRequest, TunnelProfile, TunnelRuntimeState, TunnelStatusPayload } from '../domain/tunnel/types'
 import type {
   DetectedLocalShell,
@@ -72,6 +86,8 @@ type OutputHandler = (payload: SessionOutputPayload) => void
 type StatusHandler = (payload: SessionStatusPayload) => void
 type ProgressHandler = (payload: ConnectionProgressPayload) => void
 type TransferHandler = (payload: TransferProgressPayload) => void
+type TransferConflictHandler = (payload: TransferConflictPromptPayload) => void
+type RemoteWatchHandler = (payload: RemoteWatchStatusPayload) => void
 type AuthenticationPromptHandler = (payload: AuthenticationPromptPayload) => void
 
 const browserOutputHandlers = new Set<OutputHandler>()
@@ -165,11 +181,40 @@ export async function collectServerMetrics(sessionId: string): Promise<ServerMet
   return invoke<ServerMetricsSnapshot>('collect_server_metrics', { sessionId })
 }
 export async function readRemoteText(sessionId: string, path: string): Promise<RemoteTextFile> {
-  if (!isTauriRuntime()) return { path, content: '# TerminalT remote editor\n\nUTF-8 preview file.\n', size: 48, modifiedAt: new Date().toISOString(), permissionMode: 0o644, version: 'preview-v1' }
+  if (!isTauriRuntime()) {
+    const content = '# TerminalT remote editor\n\nUTF-8 preview file.\n'
+    return {
+      path,
+      content,
+      size: content.length,
+      totalSize: content.length,
+      truncated: false,
+      readOnly: false,
+      lineEnding: 'lf',
+      encoding: 'utf-8',
+      modifiedAt: new Date().toISOString(),
+      permissionMode: 0o644,
+      version: 'preview-v1',
+    }
+  }
   return invoke<RemoteTextFile>('read_remote_text', { sessionId, path })
 }
 export async function saveRemoteText(sessionId: string, file: Pick<RemoteTextFile, 'path' | 'content' | 'version'>, overwrite = false): Promise<RemoteTextFile> {
-  if (!isTauriRuntime()) return { ...file, size: new TextEncoder().encode(file.content).length, modifiedAt: new Date().toISOString(), permissionMode: 0o644, version: crypto.randomUUID() }
+  if (!isTauriRuntime()) {
+    const size = new TextEncoder().encode(file.content).length
+    return {
+      ...file,
+      size,
+      totalSize: size,
+      truncated: false,
+      readOnly: false,
+      lineEnding: file.content.includes('\r\n') ? 'crlf' : 'lf',
+      encoding: file.content.startsWith('\uFEFF') ? 'utf-8-bom' : 'utf-8',
+      modifiedAt: new Date().toISOString(),
+      permissionMode: 0o644,
+      version: crypto.randomUUID(),
+    }
+  }
   return invoke<RemoteTextFile>('save_remote_text', { sessionId, path: file.path, content: file.content, expectedVersion: file.version, overwrite })
 }
 
@@ -944,12 +989,74 @@ export async function changeRemotePermissions(sessionId: string, paths: string[]
   await invoke('change_remote_permissions', { sessionId, paths, mode, recursive })
 }
 
+export async function createRemoteSymlink(sessionId: string, parentPath: string, name: string, targetPath: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke('create_remote_symlink', { sessionId, parentPath, name, targetPath })
+}
+
+export async function changeRemoteOwnership(
+  sessionId: string,
+  paths: string[],
+  uid: number | undefined,
+  gid: number | undefined,
+  recursive: boolean,
+): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke('change_remote_ownership', { sessionId, paths, uid: uid ?? null, gid: gid ?? null, recursive })
+}
+
 export async function startTransfer(
-  sessionId: string, direction: TransferDirection, sources: string[], targetDirectory: string,
+  sessionId: string,
+  direction: TransferDirection,
+  sources: string[],
+  targetDirectory: string,
   conflictPolicy: TransferConflictPolicy,
+  bandwidthLimitKbps = 0,
 ): Promise<TransferTask> {
   if (!isTauriRuntime()) throw new Error('浏览器预览不支持真实文件传输')
-  return invoke<TransferTask>('start_transfer', { sessionId, direction, sources, targetDirectory, conflictPolicy })
+  return invoke<TransferTask>('start_transfer', {
+    sessionId,
+    direction,
+    sources,
+    targetDirectory,
+    conflictPolicy,
+    bandwidthLimitKbps,
+  })
+}
+
+export async function pauseTransfer(sessionId: string, taskId: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke('pause_transfer', { sessionId, taskId })
+}
+
+export async function resumeTransfer(sessionId: string, taskId: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke('resume_transfer', { sessionId, taskId })
+}
+
+export async function pauseAllTransfers(sessionId: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke('pause_all_transfers', { sessionId })
+}
+
+export async function resumeAllTransfers(sessionId: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke('resume_all_transfers', { sessionId })
+}
+
+export async function setTransferBandwidthLimit(sessionId: string, taskId: string, bandwidthLimitKbps: number): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke('set_transfer_bandwidth_limit', { sessionId, taskId, bandwidthLimitKbps })
+}
+
+export async function setTransferConcurrency(maxConcurrency: number): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke('set_transfer_concurrency', { maxConcurrency })
+}
+
+export async function respondTransferConflict(response: TransferConflictResponse): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke('respond_transfer_conflict', { response })
 }
 
 export async function cancelTransfer(sessionId: string, taskId: string): Promise<void> {
@@ -970,6 +1077,106 @@ export async function clearCompletedTransfers(sessionId: string): Promise<void> 
 export async function listenToTransferProgress(handler: TransferHandler): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => undefined
   return listen<TransferProgressPayload>('transfer-progress', (event) => handler(event.payload))
+}
+
+export async function listenToTransferConflict(handler: TransferConflictHandler): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => undefined
+  return listen<TransferConflictPromptPayload>('transfer-conflict', (event) => handler(event.payload))
+}
+
+export async function listLocalDirectory(path?: string): Promise<LocalDirectoryListing> {
+  if (!isTauriRuntime()) {
+    const current = path ?? 'C:\\Users\\TerminalT\\Downloads'
+    return {
+      path: current,
+      parentPath: current ? 'C:\\Users\\TerminalT' : undefined,
+      truncated: false,
+      entries: [
+        { name: 'releases', path: `${current}\\releases`, kind: 'directory', size: 0, modifiedAt: new Date().toISOString() },
+        { name: 'deploy.tar.gz', path: `${current}\\deploy.tar.gz`, kind: 'file', size: 2048576, modifiedAt: new Date().toISOString() },
+      ],
+    }
+  }
+  return invoke<LocalDirectoryListing>('list_local_directory', { path: path ?? null })
+}
+
+export async function createLocalDirectory(parentPath: string, name: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke('create_local_directory', { parentPath, name })
+}
+
+const previewBookmarksKey = 'terminalt-preview-sftp-bookmarks-v1'
+
+export async function listSftpBookmarks(connectionId?: string): Promise<SftpBookmark[]> {
+  if (!isTauriRuntime()) {
+    try {
+      const items = JSON.parse(localStorage.getItem(previewBookmarksKey) ?? '[]') as SftpBookmark[]
+      return connectionId ? items.filter((b) => !b.connectionId || b.connectionId === connectionId) : items
+    } catch {
+      return []
+    }
+  }
+  return invoke<SftpBookmark[]>('list_sftp_bookmarks', { connectionId: connectionId ?? null })
+}
+
+export async function saveSftpBookmark(request: SaveSftpBookmarkRequest): Promise<SftpBookmark> {
+  if (!isTauriRuntime()) {
+    const items = await listSftpBookmarks()
+    const created: SftpBookmark = {
+      id: request.id ?? crypto.randomUUID(),
+      label: request.label,
+      path: request.path,
+      connectionId: request.connectionId,
+      createdAt: new Date().toISOString(),
+    }
+    const next = [created, ...items.filter((item) => item.id !== created.id)]
+    localStorage.setItem(previewBookmarksKey, JSON.stringify(next))
+    return created
+  }
+  return invoke<SftpBookmark>('save_sftp_bookmark', { request })
+}
+
+export async function deleteSftpBookmark(bookmarkId: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    const items = await listSftpBookmarks()
+    localStorage.setItem(previewBookmarksKey, JSON.stringify(items.filter((item) => item.id !== bookmarkId)))
+    return
+  }
+  await invoke('delete_sftp_bookmark', { bookmarkId })
+}
+
+export async function openRemoteInExternalEditor(sessionId: string, remotePath: string): Promise<RemoteWatchEntry> {
+  if (!isTauriRuntime()) {
+    return {
+      watchId: crypto.randomUUID(),
+      sessionId,
+      remotePath,
+      localPath: 'C:\\Temp\\preview-remote-edit.txt',
+      status: 'watching',
+      message: '浏览器预览模式模拟外部监听',
+    }
+  }
+  return invoke<RemoteWatchEntry>('open_remote_in_external_editor', { sessionId, remotePath })
+}
+
+export async function listRemoteWatches(sessionId?: string): Promise<RemoteWatchEntry[]> {
+  if (!isTauriRuntime()) return []
+  return invoke<RemoteWatchEntry[]>('list_remote_watches', { sessionId: sessionId ?? null })
+}
+
+export async function resolveRemoteWatchConflict(watchId: string, action: RemoteWatchConflictAction): Promise<RemoteWatchEntry> {
+  if (!isTauriRuntime()) throw new Error('浏览器预览不支持外部编辑冲突处理')
+  return invoke<RemoteWatchEntry>('resolve_remote_watch_conflict', { watchId, action })
+}
+
+export async function closeRemoteWatch(watchId: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke('close_remote_watch', { watchId })
+}
+
+export async function listenToRemoteWatchStatus(handler: RemoteWatchHandler): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => undefined
+  return listen<RemoteWatchStatusPayload>('remote-watch-status', (event) => handler(event.payload))
 }
 
 export function normalizeCommandError(error: unknown): AppCommandError {

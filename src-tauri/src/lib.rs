@@ -9,6 +9,7 @@ mod local_pty;
 mod models;
 mod network;
 mod quick_commands;
+mod remote_watch;
 mod session;
 mod settings;
 mod ssh_client;
@@ -27,13 +28,15 @@ use models::{
     ConnectionProgressPayload, ConnectionRequest, ConnectionTestResult, DeployPublicKeyRequest,
     DeployPublicKeyResult, DetectedLocalShell, GenerateSshKeyRequest, GeneratedSshKeyInfo,
     GroupNameRequest, HealthResponse, HostKeyAction, HostKeyApproval, HostKeyInspection,
-    HostKeyStatus, IdentityProfile, JumpHostRequest, KeepaliveSettings, LocalProfileSnapshot,
-    LocalTerminalProfile, ReconnectSavedSessionRequest, RemoteDirectoryListing,
-    SaveConnectionRequest, SaveIdentityRequest, SaveLocalProfileRequest, SaveTunnelRequest,
+    HostKeyStatus, IdentityProfile, JumpHostRequest, KeepaliveSettings, LocalDirectoryListing,
+    LocalProfileSnapshot, LocalTerminalProfile, ReconnectSavedSessionRequest,
+    RemoteDirectoryListing, RemoteWatchConflictAction, RemoteWatchEntry, SaveConnectionRequest,
+    SaveIdentityRequest, SaveLocalProfileRequest, SaveSftpBookmarkRequest, SaveTunnelRequest,
     SavedSessionRequest, SessionBackendKind, SessionOutputPayload, SessionState, SessionStatus,
-    SessionStatusPayload, SshAlgorithmPolicy, SshConfigImportPreview, SshConfigImportResult,
-    StartLocalSessionRequest, TransferConflictPolicy, TransferDirection, TransferTask,
-    TunnelProfile, TunnelRuntimeState, WindowState,
+    SessionStatusPayload, SftpBookmark, SshAlgorithmPolicy, SshConfigImportPreview,
+    SshConfigImportResult, StartLocalSessionRequest, TransferConflictPolicy,
+    TransferConflictResponse, TransferDirection, TransferTask, TunnelProfile, TunnelRuntimeState,
+    WindowState,
 };
 use session::{OperationRegistry, SessionRegistry};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -44,20 +47,26 @@ use uuid::Uuid;
 fn load_settings(
     app: AppHandle,
     store: State<'_, settings::SettingsStore>,
+    limiter: State<'_, transfer_registry::TransferLimiter>,
 ) -> Result<settings::AppSettings, AppError> {
     let download = app
         .path()
         .download_dir()
         .map_err(|error| AppError::asset_storage("无法确定系统下载目录", error.to_string()))?;
-    store.load(&download)
+    let loaded = store.load(&download)?;
+    limiter.set_max_concurrency(usize::from(loaded.transfer_max_concurrency));
+    Ok(loaded)
 }
 
 #[tauri::command]
 fn save_settings(
     store: State<'_, settings::SettingsStore>,
+    limiter: State<'_, transfer_registry::TransferLimiter>,
     settings: settings::AppSettings,
 ) -> Result<(), AppError> {
-    store.save(&settings)
+    store.save(&settings)?;
+    limiter.set_max_concurrency(usize::from(settings.transfer_max_concurrency));
+    Ok(())
 }
 
 #[tauri::command]
@@ -778,6 +787,46 @@ async fn change_remote_permissions(
 }
 
 #[tauri::command]
+async fn create_remote_symlink(
+    registry: State<'_, SessionRegistry>,
+    session_id: String,
+    parent_path: String,
+    name: String,
+    target_path: String,
+) -> Result<(), AppError> {
+    let name = validate_remote_name(&name)?;
+    let parent_path = validate_remote_path(&parent_path)?;
+    let target_path = target_path.trim().to_owned();
+    if target_path.is_empty() || target_path.len() > 4096 || target_path.contains('\0') {
+        return Err(AppError::validation("软链接目标路径无效"));
+    }
+    registry
+        .create_remote_symlink(&session_id, parent_path, name, target_path)
+        .await
+}
+
+#[tauri::command]
+async fn change_remote_ownership(
+    registry: State<'_, SessionRegistry>,
+    session_id: String,
+    paths: Vec<String>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    recursive: bool,
+) -> Result<(), AppError> {
+    if paths.is_empty() || paths.len() > 5000 || (uid.is_none() && gid.is_none()) {
+        return Err(AppError::validation("属主参数或远端对象数量无效"));
+    }
+    let paths = paths
+        .iter()
+        .map(|path| validate_remote_path(path))
+        .collect::<Result<Vec<_>, AppError>>()?;
+    registry
+        .change_remote_ownership(&session_id, paths, uid, gid, recursive)
+        .await
+}
+
+#[tauri::command]
 async fn read_remote_text(
     registry: State<'_, SessionRegistry>,
     session_id: String,
@@ -816,6 +865,7 @@ async fn start_transfer(
     sources: Vec<String>,
     target_directory: String,
     conflict_policy: TransferConflictPolicy,
+    bandwidth_limit_kbps: Option<u64>,
 ) -> Result<TransferTask, AppError> {
     if sources.is_empty()
         || sources.len() > 5000
@@ -835,6 +885,7 @@ async fn start_transfer(
             validate_remote_path(source)?;
         }
     }
+    let limit = bandwidth_limit_kbps.unwrap_or(0).min(1_000_000);
     registry
         .start_transfer(
             &session_id,
@@ -842,8 +893,161 @@ async fn start_transfer(
             sources,
             target_directory,
             conflict_policy,
+            limit,
         )
         .await
+}
+
+#[tauri::command]
+fn pause_transfer(
+    registry: State<'_, SessionRegistry>,
+    session_id: String,
+    task_id: String,
+) -> Result<(), AppError> {
+    registry.pause_transfer(&session_id, task_id)
+}
+
+#[tauri::command]
+fn resume_transfer(
+    registry: State<'_, SessionRegistry>,
+    session_id: String,
+    task_id: String,
+) -> Result<(), AppError> {
+    registry.resume_transfer(&session_id, task_id)
+}
+
+#[tauri::command]
+fn pause_all_transfers(
+    registry: State<'_, SessionRegistry>,
+    session_id: String,
+) -> Result<(), AppError> {
+    registry.pause_all_transfers(&session_id)
+}
+
+#[tauri::command]
+fn resume_all_transfers(
+    registry: State<'_, SessionRegistry>,
+    session_id: String,
+) -> Result<(), AppError> {
+    registry.resume_all_transfers(&session_id)
+}
+
+#[tauri::command]
+fn set_transfer_bandwidth_limit(
+    registry: State<'_, SessionRegistry>,
+    session_id: String,
+    task_id: String,
+    bandwidth_limit_kbps: u64,
+) -> Result<(), AppError> {
+    registry.set_transfer_bandwidth_limit(&session_id, task_id, bandwidth_limit_kbps.min(1_000_000))
+}
+
+#[tauri::command]
+fn set_transfer_concurrency(
+    limiter: State<'_, transfer_registry::TransferLimiter>,
+    max_concurrency: u8,
+) -> Result<(), AppError> {
+    if !(1..=8).contains(&max_concurrency) {
+        return Err(AppError::validation("并发传输上限必须为 1～8"));
+    }
+    limiter.set_max_concurrency(usize::from(max_concurrency));
+    Ok(())
+}
+
+#[tauri::command]
+fn respond_transfer_conflict(
+    broker: State<'_, transfer_registry::TransferConflictBroker>,
+    response: TransferConflictResponse,
+) -> Result<(), AppError> {
+    broker.respond(response)
+}
+
+#[tauri::command]
+async fn list_local_directory(
+    app: AppHandle,
+    path: Option<String>,
+) -> Result<LocalDirectoryListing, AppError> {
+    let fallback = app.path().download_dir().ok();
+    remote_watch::list_local_directory(path, fallback).await
+}
+
+#[tauri::command]
+async fn create_local_directory(parent_path: String, name: String) -> Result<(), AppError> {
+    remote_watch::create_local_directory(parent_path, name).await
+}
+
+#[tauri::command]
+fn list_sftp_bookmarks(
+    store: State<'_, transfer_registry::SftpBookmarkStore>,
+    connection_id: Option<String>,
+) -> Result<Vec<SftpBookmark>, AppError> {
+    store.list(connection_id.as_deref())
+}
+
+#[tauri::command]
+fn save_sftp_bookmark(
+    store: State<'_, transfer_registry::SftpBookmarkStore>,
+    request: SaveSftpBookmarkRequest,
+) -> Result<SftpBookmark, AppError> {
+    store.save(request)
+}
+
+#[tauri::command]
+fn delete_sftp_bookmark(
+    store: State<'_, transfer_registry::SftpBookmarkStore>,
+    bookmark_id: String,
+) -> Result<(), AppError> {
+    store.delete(&bookmark_id)
+}
+
+#[tauri::command]
+async fn open_remote_in_external_editor(
+    app: AppHandle,
+    watches: State<'_, remote_watch::RemoteWatchRegistry>,
+    settings_store: State<'_, settings::SettingsStore>,
+    session_id: String,
+    remote_path: String,
+) -> Result<RemoteWatchEntry, AppError> {
+    let editor_command = app
+        .path()
+        .download_dir()
+        .ok()
+        .and_then(|dir| settings_store.load(&dir).ok())
+        .map(|s| s.external_editor_command)
+        .unwrap_or_default();
+    let host: std::sync::Arc<dyn remote_watch::RemoteWatchHost> =
+        std::sync::Arc::new(remote_watch::TauriRemoteWatchHost::new(app));
+    watches
+        .open_in_external_editor(host, session_id, remote_path, editor_command, true)
+        .await
+}
+
+#[tauri::command]
+fn list_remote_watches(
+    watches: State<'_, remote_watch::RemoteWatchRegistry>,
+    session_id: Option<String>,
+) -> Result<Vec<RemoteWatchEntry>, AppError> {
+    watches.list(session_id.as_deref())
+}
+
+#[tauri::command]
+async fn resolve_remote_watch_conflict(
+    watches: State<'_, remote_watch::RemoteWatchRegistry>,
+    watch_id: String,
+    action: RemoteWatchConflictAction,
+) -> Result<RemoteWatchEntry, AppError> {
+    watches.resolve_conflict(&watch_id, action).await
+}
+
+#[tauri::command]
+async fn close_remote_watch(
+    app: AppHandle,
+    watches: State<'_, remote_watch::RemoteWatchRegistry>,
+    watch_id: String,
+) -> Result<(), AppError> {
+    let host: std::sync::Arc<dyn remote_watch::RemoteWatchHost> =
+        std::sync::Arc::new(remote_watch::TauriRemoteWatchHost::new(app));
+    watches.close_watch(Some(&host), &watch_id).await
 }
 
 #[tauri::command]
@@ -1446,6 +1650,8 @@ pub fn run() {
         .manage(tunnel::TunnelRegistry::default())
         .manage(OperationRegistry::default())
         .manage(authentication::AuthenticationBroker::default())
+        .manage(transfer_registry::TransferLimiter::default())
+        .manage(transfer_registry::TransferConflictBroker::default())
         .manage(updater::UpdateStore::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1456,7 +1662,16 @@ pub fn run() {
                 asset_path,
                 credentials::system_vault(),
             ));
-            app.manage(settings::SettingsStore::new(data_dir.join("settings.json")));
+            let settings_store = settings::SettingsStore::new(data_dir.join("settings.json"));
+            if let Ok(download_dir) = app.path().download_dir() {
+                if let Ok(initial_settings) = settings_store.load(&download_dir) {
+                    app.state::<transfer_registry::TransferLimiter>()
+                        .set_max_concurrency(usize::from(
+                            initial_settings.transfer_max_concurrency,
+                        ));
+                }
+            }
+            app.manage(settings_store);
             app.manage(workspace::WorkspaceStore::new(
                 data_dir.join("workspace.json"),
             ));
@@ -1465,6 +1680,12 @@ pub fn run() {
             ));
             app.manage(transfer_registry::TransferRegistry::new(
                 data_dir.join("transfers.json"),
+            ));
+            app.manage(transfer_registry::SftpBookmarkStore::new(
+                data_dir.join("sftp-bookmarks.json"),
+            ));
+            app.manage(remote_watch::RemoteWatchRegistry::new(
+                data_dir.join("remote-edit-temp"),
             ));
             app.manage(local_pty::LocalProfileStore::new(
                 data_dir.join("local-profiles.json"),
@@ -1574,13 +1795,31 @@ pub fn run() {
             rename_remote_entry,
             delete_remote_entries,
             change_remote_permissions,
+            create_remote_symlink,
+            change_remote_ownership,
             read_remote_text,
             save_remote_text,
             collect_server_metrics,
             start_transfer,
+            pause_transfer,
+            resume_transfer,
+            pause_all_transfers,
+            resume_all_transfers,
+            set_transfer_bandwidth_limit,
+            set_transfer_concurrency,
+            respond_transfer_conflict,
             cancel_transfer,
             list_transfer_tasks,
             clear_completed_transfers,
+            list_local_directory,
+            create_local_directory,
+            list_sftp_bookmarks,
+            save_sftp_bookmark,
+            delete_sftp_bookmark,
+            open_remote_in_external_editor,
+            list_remote_watches,
+            resolve_remote_watch_conflict,
+            close_remote_watch,
             inspect_ssh_host_key,
             inspect_saved_ssh_host_key,
             test_ssh_connection,
@@ -1612,6 +1851,21 @@ async fn shutdown_runtime(app: &AppHandle, for_update: bool) -> Result<(), AppEr
     let mut failures = Vec::new();
     if let Err(error) = app.state::<OperationRegistry>().cancel_all() {
         failures.push(error.code.to_owned());
+    }
+    if let Err(error) = app
+        .state::<transfer_registry::TransferConflictBroker>()
+        .cancel_all()
+    {
+        failures.push(error.code.to_owned());
+    }
+    match app
+        .state::<remote_watch::RemoteWatchRegistry>()
+        .shutdown_bounded(time::Duration::from_secs(2))
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => failures.push("REMOTE-WATCH-SHUTDOWN-TIMEOUT".to_owned()),
+        Err(error) => failures.push(error.code.to_owned()),
     }
     match app
         .state::<tunnel::TunnelRegistry>()

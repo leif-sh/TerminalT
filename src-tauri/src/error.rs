@@ -238,6 +238,30 @@ impl AppError {
         Self::new(code, "ssh-key", message, Some(details.into()), retryable)
     }
 
+    pub fn sftp_conflict(
+        code: &'static str,
+        message: impl Into<String>,
+        details: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        Self::new(
+            code,
+            "sftp-conflict",
+            message,
+            Some(details.into()),
+            retryable,
+        )
+    }
+
+    pub fn sftp_watch(
+        code: &'static str,
+        message: impl Into<String>,
+        details: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        Self::new(code, "sftp-watch", message, Some(details.into()), retryable)
+    }
+
     fn new(
         code: &'static str,
         category: &'static str,

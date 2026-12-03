@@ -11,6 +11,7 @@ import type { SessionState } from '../../domain/session/types'
 import { resolveTerminalTheme, type TerminalSettings } from '../../domain/terminal/settings'
 import { matchesShortcut, RESERVED_SHELL_SHORTCUTS, formatKeyboardEventToShortcut } from '../../domain/terminal/shortcuts'
 import { listenToSessionOutput, openExternalUrl, resizeSession, writeSession } from '../../lib/ipc'
+import { parseOsc7Path } from '../sftp/osc7'
 
 interface TerminalViewProps {
   session: SessionState
@@ -18,6 +19,7 @@ interface TerminalViewProps {
   settings: TerminalSettings
   onReconnect: () => void
   onCancelAutoReconnect?: () => void
+  onRemoteCwdChange?: (path: string) => void
 }
 
 interface SearchResult {
@@ -33,10 +35,12 @@ interface ContextMenuPosition {
 const MIN_FONT_SIZE = 10
 const MAX_FONT_SIZE = 36
 
-export function TerminalView({ session, active, settings, onReconnect, onCancelAutoReconnect }: TerminalViewProps) {
+export function TerminalView({ session, active, settings, onReconnect, onCancelAutoReconnect, onRemoteCwdChange }: TerminalViewProps) {
   const dialog = useDialog()
   const dialogRef = useRef(dialog)
   dialogRef.current = dialog
+  const onRemoteCwdChangeRef = useRef(onRemoteCwdChange)
+  onRemoteCwdChangeRef.current = onRemoteCwdChange
 
   const containerRef = useRef<HTMLDivElement>(null)
   const terminalRef = useRef<Terminal | undefined>(undefined)
@@ -166,6 +170,11 @@ export function TerminalView({ session, active, settings, onReconnect, onCancelA
     const searchDisposable = searchAddon.onDidChangeResults((result) => {
       setSearchResult({ index: result.resultIndex, count: result.resultCount })
     })
+    const osc7Disposable = terminal.parser.registerOscHandler(7, (data) => {
+      const next = parseOsc7Path(data)
+      if (next) onRemoteCwdChangeRef.current?.(next)
+      return false
+    })
 
     terminal.attachCustomKeyEventHandler((event) => {
       if (event.type !== 'keydown') return true
@@ -220,6 +229,7 @@ export function TerminalView({ session, active, settings, onReconnect, onCancelA
       inputDisposable.dispose()
       selectionDisposable.dispose()
       searchDisposable.dispose()
+      osc7Disposable.dispose()
       observer.disconnect()
       if (webglAddon && !webglDisposed) {
         webglDisposed = true

@@ -42,6 +42,19 @@ pub enum SessionCommand {
         recursive: bool,
         response: oneshot::Sender<Result<(), AppError>>,
     },
+    CreateRemoteSymlink {
+        parent_path: String,
+        name: String,
+        target_path: String,
+        response: oneshot::Sender<Result<(), AppError>>,
+    },
+    ChangeRemoteOwnership {
+        paths: Vec<String>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        recursive: bool,
+        response: oneshot::Sender<Result<(), AppError>>,
+    },
     ReadRemoteText {
         path: String,
         response: oneshot::Sender<Result<RemoteTextFile, AppError>>,
@@ -61,7 +74,20 @@ pub enum SessionCommand {
         sources: Vec<String>,
         target_directory: String,
         conflict_policy: TransferConflictPolicy,
+        bandwidth_limit_kbps: u64,
         response: oneshot::Sender<Result<TransferTask, AppError>>,
+    },
+    PauseTransfer {
+        task_id: String,
+    },
+    ResumeTransfer {
+        task_id: String,
+    },
+    PauseAllTransfers,
+    ResumeAllTransfers,
+    SetTransferBandwidthLimit {
+        task_id: String,
+        bandwidth_limit_kbps: u64,
     },
     CancelTransfer {
         task_id: String,
@@ -357,6 +383,54 @@ impl SessionRegistry {
             .map_err(|error| AppError::session_command_failed(error.to_string()))?
     }
 
+    pub async fn create_remote_symlink(
+        &self,
+        session_id: &str,
+        parent_path: String,
+        name: String,
+        target_path: String,
+    ) -> Result<(), AppError> {
+        let commands = self.ssh_commands(session_id)?;
+        let (response, receiver) = oneshot::channel();
+        commands
+            .send(SessionCommand::CreateRemoteSymlink {
+                parent_path,
+                name,
+                target_path,
+                response,
+            })
+            .await
+            .map_err(|error| AppError::session_command_failed(error.to_string()))?;
+        receiver
+            .await
+            .map_err(|error| AppError::session_command_failed(error.to_string()))?
+    }
+
+    pub async fn change_remote_ownership(
+        &self,
+        session_id: &str,
+        paths: Vec<String>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        recursive: bool,
+    ) -> Result<(), AppError> {
+        let commands = self.ssh_commands(session_id)?;
+        let (response, receiver) = oneshot::channel();
+        commands
+            .send(SessionCommand::ChangeRemoteOwnership {
+                paths,
+                uid,
+                gid,
+                recursive,
+                response,
+            })
+            .await
+            .map_err(|error| AppError::session_command_failed(error.to_string()))?;
+        receiver
+            .await
+            .map_err(|error| AppError::session_command_failed(error.to_string()))?
+    }
+
     pub async fn read_remote_text(
         &self,
         session_id: &str,
@@ -418,6 +492,7 @@ impl SessionRegistry {
         sources: Vec<String>,
         target_directory: String,
         conflict_policy: TransferConflictPolicy,
+        bandwidth_limit_kbps: u64,
     ) -> Result<TransferTask, AppError> {
         let commands = self.ssh_commands(session_id)?;
         let (response, receiver) = oneshot::channel();
@@ -427,6 +502,7 @@ impl SessionRegistry {
                 sources,
                 target_directory,
                 conflict_policy,
+                bandwidth_limit_kbps,
                 response,
             })
             .await
@@ -434,6 +510,37 @@ impl SessionRegistry {
         receiver
             .await
             .map_err(|error| AppError::session_command_failed(error.to_string()))?
+    }
+
+    pub fn pause_transfer(&self, session_id: &str, task_id: String) -> Result<(), AppError> {
+        self.send(session_id, SessionCommand::PauseTransfer { task_id })
+    }
+
+    pub fn resume_transfer(&self, session_id: &str, task_id: String) -> Result<(), AppError> {
+        self.send(session_id, SessionCommand::ResumeTransfer { task_id })
+    }
+
+    pub fn pause_all_transfers(&self, session_id: &str) -> Result<(), AppError> {
+        self.send(session_id, SessionCommand::PauseAllTransfers)
+    }
+
+    pub fn resume_all_transfers(&self, session_id: &str) -> Result<(), AppError> {
+        self.send(session_id, SessionCommand::ResumeAllTransfers)
+    }
+
+    pub fn set_transfer_bandwidth_limit(
+        &self,
+        session_id: &str,
+        task_id: String,
+        bandwidth_limit_kbps: u64,
+    ) -> Result<(), AppError> {
+        self.send(
+            session_id,
+            SessionCommand::SetTransferBandwidthLimit {
+                task_id,
+                bandwidth_limit_kbps,
+            },
+        )
     }
 
     pub fn cancel_transfer(&self, session_id: &str, task_id: String) -> Result<(), AppError> {
@@ -743,6 +850,7 @@ mod tests {
                     vec!["a.txt".to_owned()],
                     "/tmp".to_owned(),
                     TransferConflictPolicy::Overwrite,
+                    0,
                 )
                 .await
                 .unwrap_err()

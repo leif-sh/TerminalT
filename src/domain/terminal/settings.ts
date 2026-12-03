@@ -41,6 +41,9 @@ export interface TerminalSettings {
   autoReconnectBaseDelaySeconds: number
   connectionTimeoutSeconds: number
   defaultDownloadDirectory: string
+  transferMaxConcurrency: number
+  transferBandwidthLimitKbps: number
+  externalEditorCommand: string
   checkUpdatesOnStartup: boolean
   lastUpdateCheckAt?: string
   lastUpdateCheckResult?: string
@@ -69,6 +72,9 @@ export const defaultTerminalSettings: TerminalSettings = {
   autoReconnectBaseDelaySeconds: 2,
   connectionTimeoutSeconds: 15,
   defaultDownloadDirectory: '',
+  transferMaxConcurrency: 3,
+  transferBandwidthLimitKbps: 0,
+  externalEditorCommand: '',
   checkUpdatesOnStartup: true,
 }
 
@@ -203,6 +209,9 @@ export function normalizeTerminalSettings(value: unknown): TerminalSettings {
     autoReconnectBaseDelaySeconds: clampNumber(input.autoReconnectBaseDelaySeconds, 1, 30, defaultTerminalSettings.autoReconnectBaseDelaySeconds),
     connectionTimeoutSeconds: clampNumber(input.connectionTimeoutSeconds, 5, 60, defaultTerminalSettings.connectionTimeoutSeconds),
     defaultDownloadDirectory: typeof input.defaultDownloadDirectory === 'string' ? input.defaultDownloadDirectory : '',
+    transferMaxConcurrency: Math.round(clampNumber(input.transferMaxConcurrency, 1, 8, defaultTerminalSettings.transferMaxConcurrency)),
+    transferBandwidthLimitKbps: Math.round(clampNumber(input.transferBandwidthLimitKbps, 0, 1_000_000, defaultTerminalSettings.transferBandwidthLimitKbps)),
+    externalEditorCommand: normalizeEditorCommand(input.externalEditorCommand),
     checkUpdatesOnStartup: typeof input.checkUpdatesOnStartup === 'boolean'
       ? input.checkUpdatesOnStartup
       : defaultTerminalSettings.checkUpdatesOnStartup,
@@ -221,4 +230,11 @@ function normalizeOptionalText(value: unknown, maximumLength: number): string | 
   if (typeof value !== 'string') return undefined
   const normalized = value.trim()
   return normalized && normalized.length <= maximumLength ? normalized : undefined
+}
+
+function normalizeEditorCommand(value: unknown): string {
+  if (typeof value !== 'string') return ''
+  const trimmed = value.trim()
+  if (!trimmed || trimmed.length > 512 || /[\r\n\0]/.test(trimmed)) return ''
+  return trimmed
 }

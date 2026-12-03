@@ -1,8 +1,9 @@
 use std::{
     borrow::Cow,
+    io::SeekFrom,
     path::PathBuf,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -15,12 +16,15 @@ use russh::{
     keys::{agent::AgentIdentity, load_secret_key, ssh_key, PrivateKeyWithHashAlg},
     mac, ChannelMsg, ChannelOpenFailure, Disconnect, Preferred,
 };
-use russh_sftp::{client::SftpSession, protocol::FileType};
+use russh_sftp::{
+    client::SftpSession,
+    protocol::{FileType, OpenFlags},
+};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    sync::{mpsc, oneshot, watch, Semaphore},
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
+    sync::{mpsc, oneshot, watch},
     task::JoinSet,
 };
 use zeroize::Zeroizing;
@@ -35,20 +39,25 @@ use crate::{
         HostKeyApproval, HostKeyInspection, JumpHostRequest, MetricMemory, RemoteDirectoryEntry,
         RemoteDirectoryListing, RemoteEntryKind, RemoteTextFile, ServerMetricsSnapshot,
         SessionOutputPayload, SessionState, SessionStatus, SessionStatusPayload,
-        SshAlgorithmPolicy, TerminalEncoding, TransferConflictPolicy, TransferDirection,
-        TransferProgressPayload, TransferStatus, TransferTask,
+        SshAlgorithmPolicy, TerminalEncoding, TransferConflictAction, TransferConflictPolicy,
+        TransferConflictPromptPayload, TransferDirection, TransferProgressPayload, TransferStatus,
+        TransferTask,
     },
     network,
+    remote_watch::{RemoteWatchHost, RemoteWatchRegistry, TauriRemoteWatchHost},
     session::{SessionCommand, SessionRegistry},
+    transfer_registry::{TransferConflictBroker, TransferLimiter, TransferPermit},
     tunnel::{self, RemoteForwardTable},
 };
 
 const SESSION_OUTPUT_EVENT: &str = "session-output";
 const SESSION_STATUS_EVENT: &str = "session-status";
 const TRANSFER_PROGRESS_EVENT: &str = "transfer-progress";
+const TRANSFER_CONFLICT_EVENT: &str = "transfer-conflict";
 const AUTHENTICATION_PROMPT_EVENT: &str = "authentication-prompt";
 const CONNECTION_PROGRESS_EVENT: &str = "connection-progress";
 const INTERACTIVE_AUTH_TIMEOUT: Duration = Duration::from_secs(120);
+const CONFLICT_PROMPT_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_INTERACTIVE_ROUNDS: usize = 16;
 const MAX_INTERACTIVE_PROMPTS: usize = 16;
 const MAX_AGENT_FORWARD_CHANNELS: usize = 16;
@@ -1415,6 +1424,18 @@ fn agent_unavailable(details: String) -> AppError {
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransferSignal {
+    Running,
+    Paused,
+    Cancelled,
+}
+
+struct TransferControl {
+    signal: watch::Sender<TransferSignal>,
+    bandwidth_limit_kbps: Arc<AtomicU64>,
+}
+
 async fn run_session(
     app: AppHandle,
     session_id: String,
@@ -1433,9 +1454,7 @@ async fn run_session(
     let (sftp_commands, sftp_receiver) = mpsc::channel(8);
     let sftp_worker =
         tauri::async_runtime::spawn(run_sftp_worker(Arc::clone(&handle), sftp_receiver));
-    let transfer_slots = Arc::new(Semaphore::new(3));
-    let mut transfer_cancellations =
-        std::collections::HashMap::<String, oneshot::Sender<()>>::new();
+    let mut transfer_controls = std::collections::HashMap::<String, TransferControl>::new();
     let mut transfer_handles = JoinSet::new();
     let (mut reader, writer) = channel.split();
     if let Some(command) = startup_command {
@@ -1486,28 +1505,77 @@ async fn run_session(
                 Some(SessionCommand::ChangeRemotePermissions { paths, mode, recursive, response }) => {
                     enqueue_sftp_request(&sftp_commands, SftpRequest::ChangePermissions { paths, mode, recursive, response });
                 }
+                Some(SessionCommand::CreateRemoteSymlink { parent_path, name, target_path, response }) => {
+                    enqueue_sftp_request(&sftp_commands, SftpRequest::CreateSymlink { parent_path, name, target_path, response });
+                }
+                Some(SessionCommand::ChangeRemoteOwnership { paths, uid, gid, recursive, response }) => {
+                    enqueue_sftp_request(&sftp_commands, SftpRequest::ChangeOwnership { paths, uid, gid, recursive, response });
+                }
                 Some(SessionCommand::ReadRemoteText { path, response }) => enqueue_sftp_request(&sftp_commands, SftpRequest::ReadText { path, response }),
                 Some(SessionCommand::SaveRemoteText { path, content, expected_version, overwrite, response }) => enqueue_sftp_request(&sftp_commands, SftpRequest::SaveText { path, content, expected_version, overwrite, response }),
                 Some(SessionCommand::CollectMetrics { response }) => enqueue_sftp_request(&sftp_commands, SftpRequest::CollectMetrics { session_id: session_id.clone(), response }),
-                Some(SessionCommand::StartTransfer { direction, sources, target_directory, conflict_policy, response }) => {
-                    let task = new_transfer_task(&session_id, direction, sources, target_directory, conflict_policy);
-                    let (cancel, cancellation) = oneshot::channel();
-                    transfer_cancellations.insert(task.id.clone(), cancel);
+                Some(SessionCommand::StartTransfer { direction, sources, target_directory, conflict_policy, bandwidth_limit_kbps, response }) => {
+                    let clamped_limit = bandwidth_limit_kbps.min(1_000_000);
+                    let task = new_transfer_task(&session_id, direction, sources, target_directory, conflict_policy, clamped_limit);
+                    let (signal_tx, signal_rx) = watch::channel(TransferSignal::Running);
+                    let limit_atomic = Arc::new(AtomicU64::new(clamped_limit));
+                    transfer_controls.insert(
+                        task.id.clone(),
+                        TransferControl {
+                            signal: signal_tx,
+                            bandwidth_limit_kbps: Arc::clone(&limit_atomic),
+                        },
+                    );
                     let _ = response.send(Ok(task.clone()));
                     emit_transfer(&app, task.clone());
                     let transfer_app = app.clone();
                     let transfer_handle = Arc::clone(&handle);
-                    let transfer_slots = Arc::clone(&transfer_slots);
                     let task_id = task.id.clone();
                     transfer_handles.spawn(async move {
-                        run_transfer(transfer_app, transfer_handle, transfer_slots, task, cancellation).await;
+                        run_transfer(transfer_app, transfer_handle, task, signal_rx, limit_atomic).await;
                         task_id
                     });
                 }
-                Some(SessionCommand::CancelTransfer { task_id }) => {
-                    if let Some(cancellation) = transfer_cancellations.remove(&task_id) {
-                        let _ = cancellation.send(());
+                Some(SessionCommand::PauseTransfer { task_id }) => {
+                    if let Some(control) = transfer_controls.get(&task_id) {
+                        if *control.signal.borrow() == TransferSignal::Running {
+                            let _ = control.signal.send(TransferSignal::Paused);
+                        }
                     }
+                }
+                Some(SessionCommand::ResumeTransfer { task_id }) => {
+                    if let Some(control) = transfer_controls.get(&task_id) {
+                        if *control.signal.borrow() == TransferSignal::Paused {
+                            let _ = control.signal.send(TransferSignal::Running);
+                        }
+                    }
+                }
+                Some(SessionCommand::PauseAllTransfers) => {
+                    for control in transfer_controls.values() {
+                        if *control.signal.borrow() == TransferSignal::Running {
+                            let _ = control.signal.send(TransferSignal::Paused);
+                        }
+                    }
+                }
+                Some(SessionCommand::ResumeAllTransfers) => {
+                    for control in transfer_controls.values() {
+                        if *control.signal.borrow() == TransferSignal::Paused {
+                            let _ = control.signal.send(TransferSignal::Running);
+                        }
+                    }
+                }
+                Some(SessionCommand::SetTransferBandwidthLimit { task_id, bandwidth_limit_kbps }) => {
+                    if let Some(control) = transfer_controls.get(&task_id) {
+                        control
+                            .bandwidth_limit_kbps
+                            .store(bandwidth_limit_kbps.min(1_000_000), Ordering::Relaxed);
+                    }
+                }
+                Some(SessionCommand::CancelTransfer { task_id }) => {
+                    if let Some(control) = transfer_controls.remove(&task_id) {
+                        let _ = control.signal.send(TransferSignal::Cancelled);
+                    }
+                    let _ = app.state::<TransferConflictBroker>().cancel_task(&task_id);
                 }
                 Some(SessionCommand::StartTunnel { profile, response }) => {
                     let result = app
@@ -1531,7 +1599,7 @@ async fn run_session(
             },
             completed = transfer_handles.join_next(), if !transfer_handles.is_empty() => {
                 if let Some(Ok(task_id)) = completed {
-                    transfer_cancellations.remove(&task_id);
+                    transfer_controls.remove(&task_id);
                 }
             }
             message = reader.wait() => match message {
@@ -1571,9 +1639,17 @@ async fn run_session(
     drop(sftp_commands);
     sftp_worker.abort();
     let _ = sftp_worker.await;
-    for (_, cancellation) in transfer_cancellations.drain() {
-        let _ = cancellation.send(());
+    for (_, control) in transfer_controls.drain() {
+        let _ = control.signal.send(TransferSignal::Cancelled);
     }
+    let _ = app
+        .state::<TransferConflictBroker>()
+        .cancel_session(&session_id);
+    let watch_host: Arc<dyn RemoteWatchHost> = Arc::new(TauriRemoteWatchHost::new(app.clone()));
+    let _ = app
+        .state::<RemoteWatchRegistry>()
+        .close_session(Some(&watch_host), &session_id)
+        .await;
     let _ = tokio::time::timeout(Duration::from_millis(1200), async {
         while transfer_handles.join_next().await.is_some() {}
     })
@@ -1626,6 +1702,19 @@ enum SftpRequest {
         recursive: bool,
         response: tokio::sync::oneshot::Sender<Result<(), AppError>>,
     },
+    CreateSymlink {
+        parent_path: String,
+        name: String,
+        target_path: String,
+        response: tokio::sync::oneshot::Sender<Result<(), AppError>>,
+    },
+    ChangeOwnership {
+        paths: Vec<String>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        recursive: bool,
+        response: tokio::sync::oneshot::Sender<Result<(), AppError>>,
+    },
     ReadText {
         path: String,
         response: oneshot::Sender<Result<RemoteTextFile, AppError>>,
@@ -1664,7 +1753,9 @@ fn enqueue_sftp_request(sender: &mpsc::Sender<SftpRequest>, request: SftpRequest
             SftpRequest::CreateDirectory { response, .. }
             | SftpRequest::Rename { response, .. }
             | SftpRequest::Delete { response, .. }
-            | SftpRequest::ChangePermissions { response, .. } => {
+            | SftpRequest::ChangePermissions { response, .. }
+            | SftpRequest::CreateSymlink { response, .. }
+            | SftpRequest::ChangeOwnership { response, .. } => {
                 let _ = response.send(Err(failure()));
             }
             SftpRequest::ReadText { response, .. } | SftpRequest::SaveText { response, .. } => {
@@ -1727,6 +1818,27 @@ async fn run_sftp_worker(
             } => {
                 let _ = response.send(
                     change_remote_permissions(&handle, &mut sftp, paths, mode, recursive).await,
+                );
+            }
+            SftpRequest::CreateSymlink {
+                parent_path,
+                name,
+                target_path,
+                response,
+            } => {
+                let _ = response.send(
+                    create_remote_symlink(&handle, &mut sftp, parent_path, name, target_path).await,
+                );
+            }
+            SftpRequest::ChangeOwnership {
+                paths,
+                uid,
+                gid,
+                recursive,
+                response,
+            } => {
+                let _ = response.send(
+                    change_remote_ownership(&handle, &mut sftp, paths, uid, gid, recursive).await,
                 );
             }
             SftpRequest::ReadText { path, response } => {
@@ -2031,25 +2143,21 @@ async fn read_remote_text(
         .metadata(path.clone())
         .await
         .map_err(map_sftp_error)?;
-    let size = metadata.size.unwrap_or(0);
-    if size > MAX_REMOTE_EDIT_BYTES {
-        return Err(AppError::operations(
-            "REMOTE-EDIT-FILE-TOO-LARGE",
-            "远端文件超过 1 MiB 编辑上限",
-            format!("size={size}"),
-            false,
-        ));
-    }
-    let mut file = session.open(path.clone()).await.map_err(map_sftp_error)?;
-    let mut bytes = Vec::with_capacity(size as usize);
-    file.read_to_end(&mut bytes).await.map_err(|error| {
-        AppError::operations(
-            "REMOTE-EDIT-SAVE-FAILED",
-            "无法读取远端文本",
-            error.to_string(),
-            true,
-        )
-    })?;
+    let total_size = metadata.size.unwrap_or(0);
+    let truncated = total_size > MAX_REMOTE_EDIT_BYTES;
+    let file = session.open(path.clone()).await.map_err(map_sftp_error)?;
+    let mut bytes = Vec::with_capacity(total_size.min(MAX_REMOTE_EDIT_BYTES) as usize);
+    file.take(MAX_REMOTE_EDIT_BYTES)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|error| {
+            AppError::operations(
+                "REMOTE-EDIT-SAVE-FAILED",
+                "无法读取远端文本",
+                error.to_string(),
+                true,
+            )
+        })?;
     if bytes.contains(&0) {
         return Err(AppError::operations(
             "REMOTE-EDIT-NOT-TEXT",
@@ -2058,15 +2166,40 @@ async fn read_remote_text(
             false,
         ));
     }
-    let content = String::from_utf8(bytes).map_err(|_| {
-        AppError::operations(
-            "REMOTE-EDIT-NOT-TEXT",
-            "远端文件不是 UTF-8 文本",
-            "invalid UTF-8",
-            false,
-        )
-    })?;
-    Ok(remote_text_model(path, content, &metadata))
+    let content = if truncated {
+        decode_utf8_trimmed(&bytes).ok_or_else(|| {
+            AppError::operations(
+                "REMOTE-EDIT-NOT-TEXT",
+                "远端文件不是 UTF-8 文本",
+                "invalid UTF-8",
+                false,
+            )
+        })?
+    } else {
+        String::from_utf8(bytes).map_err(|_| {
+            AppError::operations(
+                "REMOTE-EDIT-NOT-TEXT",
+                "远端文件不是 UTF-8 文本",
+                "invalid UTF-8",
+                false,
+            )
+        })?
+    };
+    Ok(remote_text_model(
+        path, content, &metadata, total_size, truncated,
+    ))
+}
+
+fn decode_utf8_trimmed(bytes: &[u8]) -> Option<String> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Some(text.to_owned()),
+        Err(error) if error.error_len().is_none() && error.valid_up_to() > 0 => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()])
+                .ok()
+                .map(str::to_owned)
+        }
+        Err(_) => None,
+    }
 }
 
 async fn save_remote_text(
@@ -2087,6 +2220,14 @@ async fn save_remote_text(
         ));
     }
     let current = read_remote_text(handle, sftp, path.clone()).await?;
+    if current.read_only || current.truncated {
+        return Err(AppError::operations(
+            "REMOTE-EDIT-FILE-TOO-LARGE",
+            "远端文件超过 1 MiB 编辑上限，当前仅支持只读预览",
+            format!("size={}", current.total_size),
+            false,
+        ));
+    }
     if !overwrite && current.version != expected_version {
         return Err(AppError::operations(
             "REMOTE-EDIT-CONFLICT",
@@ -2146,11 +2287,24 @@ fn remote_text_model(
     path: String,
     content: String,
     metadata: &russh_sftp::protocol::FileAttributes,
+    total_size: u64,
+    truncated: bool,
 ) -> RemoteTextFile {
     let version = format!("{:x}", Sha256::digest(content.as_bytes()));
+    let encoding = if content.starts_with('\u{FEFF}') {
+        "utf-8-bom"
+    } else {
+        "utf-8"
+    };
+    let line_ending = detect_line_ending(&content);
     RemoteTextFile {
         path,
         size: content.len() as u64,
+        total_size,
+        truncated,
+        read_only: truncated,
+        line_ending: line_ending.to_owned(),
+        encoding: encoding.to_owned(),
         content,
         modified_at: metadata
             .modified()
@@ -2158,6 +2312,29 @@ fn remote_text_model(
             .map(|value| chrono::DateTime::<chrono::Utc>::from(value).to_rfc3339()),
         permission_mode: metadata.permissions.map(|mode| mode & 0o7777),
         version,
+    }
+}
+
+fn detect_line_ending(content: &str) -> &'static str {
+    let mut has_crlf = false;
+    let mut has_lf = false;
+    let bytes = content.as_bytes();
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'\n' {
+            if index > 0 && bytes[index - 1] == b'\r' {
+                has_crlf = true;
+            } else {
+                has_lf = true;
+            }
+            if has_crlf && has_lf {
+                return "mixed";
+            }
+        }
+    }
+    if has_crlf {
+        "crlf"
+    } else {
+        "lf"
     }
 }
 fn validate_remote_text_path(path: &str) -> Result<(), AppError> {
@@ -2503,6 +2680,86 @@ async fn change_remote_permissions(
     Ok(())
 }
 
+async fn create_remote_symlink(
+    handle: &client::Handle<VerifiedHandler>,
+    sftp: &mut Option<SftpSession>,
+    parent_path: String,
+    name: String,
+    target_path: String,
+) -> Result<(), AppError> {
+    let session = ensure_sftp_session(handle, sftp).await?;
+    let parent = session
+        .canonicalize(parent_path)
+        .await
+        .map_err(map_sftp_error)?;
+    let link_path = join_remote_path(&parent, &name);
+    if session.symlink_metadata(link_path.clone()).await.is_ok() {
+        return Err(AppError::sftp(
+            "SFTP-TARGET-EXISTS",
+            "同名文件、目录或软链接已存在",
+            link_path,
+        ));
+    }
+    // OpenSSH sftp-server reverses SSH_FXP_SYMLINK wire fields (targetpath first, linkpath second).
+    session
+        .symlink(target_path, link_path.clone())
+        .await
+        .map_err(|error| {
+            AppError::sftp(
+                "SFTP-SYMLINK-FAILED",
+                "无法创建远端软链接（服务端可能不支持该协议扩展）",
+                format!("link={link_path}: {error}"),
+            )
+        })
+}
+
+async fn change_remote_ownership(
+    handle: &client::Handle<VerifiedHandler>,
+    sftp: &mut Option<SftpSession>,
+    paths: Vec<String>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    recursive: bool,
+) -> Result<(), AppError> {
+    if uid.is_none() && gid.is_none() {
+        return Err(AppError::validation("请至少指定 UID 或 GID"));
+    }
+    let session = ensure_sftp_session(handle, sftp).await?;
+    let mut targets = Vec::new();
+    for path in paths {
+        let metadata = session
+            .symlink_metadata(path.clone())
+            .await
+            .map_err(map_sftp_error)?;
+        if recursive && metadata.file_type() == FileType::Dir {
+            targets.extend(scan_remote_tree(session, path, false).await?);
+        } else {
+            targets.push((path, metadata.file_type(), 0));
+        }
+    }
+    for (path, kind, _) in targets {
+        if kind == FileType::Symlink {
+            continue;
+        }
+        let attributes = russh_sftp::protocol::FileAttributes {
+            uid,
+            gid,
+            ..Default::default()
+        };
+        session
+            .set_metadata(path.clone(), attributes)
+            .await
+            .map_err(|error| {
+                AppError::sftp(
+                    "SFTP-CHOWN-FAILED",
+                    "无法修改远端文件属主（可能缺少 root/chown 权限或服务端不支持）",
+                    format!("path={path}: {error}"),
+                )
+            })?;
+    }
+    Ok(())
+}
+
 async fn scan_remote_tree(
     session: &SftpSession,
     root: String,
@@ -2557,12 +2814,86 @@ fn join_remote_path(parent: &str, name: &str) -> String {
     }
 }
 
+#[derive(Clone)]
+enum TransferSink {
+    Tauri(AppHandle),
+    #[cfg(test)]
+    Test {
+        events: Arc<std::sync::Mutex<Vec<TransferTask>>>,
+        conflicts: Arc<std::sync::Mutex<Vec<TransferConflictPromptPayload>>>,
+        limiter: Arc<TransferLimiter>,
+        broker: Arc<TransferConflictBroker>,
+    },
+}
+
+impl TransferSink {
+    fn emit_task(&self, task: TransferTask) {
+        match self {
+            Self::Tauri(app) => emit_transfer(app, task),
+            #[cfg(test)]
+            Self::Test { events, .. } => {
+                if let Ok(mut guard) = events.lock() {
+                    guard.push(task);
+                }
+            }
+        }
+    }
+
+    fn emit_conflict(&self, payload: TransferConflictPromptPayload) {
+        match self {
+            Self::Tauri(app) => {
+                let _ = app.emit(TRANSFER_CONFLICT_EVENT, payload);
+            }
+            #[cfg(test)]
+            Self::Test { conflicts, .. } => {
+                if let Ok(mut guard) = conflicts.lock() {
+                    guard.push(payload);
+                }
+            }
+        }
+    }
+
+    fn limiter(&self) -> &TransferLimiter {
+        match self {
+            Self::Tauri(app) => app.state::<TransferLimiter>().inner(),
+            #[cfg(test)]
+            Self::Test { limiter, .. } => limiter,
+        }
+    }
+
+    fn broker(&self) -> &TransferConflictBroker {
+        match self {
+            Self::Tauri(app) => app.state::<TransferConflictBroker>().inner(),
+            #[cfg(test)]
+            Self::Test { broker, .. } => broker,
+        }
+    }
+
+    fn record_diagnostic(&self, task: &TransferTask) {
+        match self {
+            Self::Tauri(app) => {
+                app.state::<crate::diagnostics::DiagnosticLog>().record(
+                    "sftp-transfer",
+                    task.error.as_deref(),
+                    &format!(
+                        "session={} direction={:?} status={:?} bytes={}",
+                        task.session_id, task.direction, task.status, task.transferred_bytes
+                    ),
+                );
+            }
+            #[cfg(test)]
+            Self::Test { .. } => {}
+        }
+    }
+}
+
 fn new_transfer_task(
     session_id: &str,
     direction: TransferDirection,
     sources: Vec<String>,
     target_directory: String,
     conflict_policy: TransferConflictPolicy,
+    bandwidth_limit_kbps: u64,
 ) -> TransferTask {
     let file_name = if sources.len() == 1 {
         transfer_source_name(&sources[0], direction).unwrap_or_else(|| "未命名对象".to_owned())
@@ -2590,6 +2921,8 @@ fn new_transfer_task(
         bytes_per_second: 0,
         current_path: None,
         elapsed_seconds: 0,
+        bandwidth_limit_kbps,
+        resumable: true,
         status: TransferStatus::Queued,
         error: None,
         errors: Vec::new(),
@@ -2600,6 +2933,7 @@ fn emit_transfer(app: &AppHandle, task: TransferTask) {
     let persist = matches!(
         task.status,
         TransferStatus::Queued
+            | TransferStatus::Paused
             | TransferStatus::Completed
             | TransferStatus::Failed
             | TransferStatus::Cancelled
@@ -2616,46 +2950,125 @@ fn emit_transfer(app: &AppHandle, task: TransferTask) {
 async fn run_transfer(
     app: AppHandle,
     handle: Arc<client::Handle<VerifiedHandler>>,
-    slots: Arc<Semaphore>,
-    mut task: TransferTask,
-    mut cancellation: oneshot::Receiver<()>,
+    task: TransferTask,
+    signal: watch::Receiver<TransferSignal>,
+    limit_atomic: Arc<AtomicU64>,
 ) {
-    let permit = tokio::select! {
-        permit = slots.acquire_owned() => match permit { Ok(value) => value, Err(_) => return },
-        _ = &mut cancellation => {
+    let sink = TransferSink::Tauri(app);
+    run_transfer_with_sink(&sink, handle, task, signal, limit_atomic).await;
+}
+
+async fn run_transfer_with_sink(
+    sink: &TransferSink,
+    handle: Arc<client::Handle<VerifiedHandler>>,
+    mut task: TransferTask,
+    mut signal: watch::Receiver<TransferSignal>,
+    limit_atomic: Arc<AtomicU64>,
+) {
+    let permit = match acquire_permit_or_pause(sink, &mut task, &mut signal, false).await {
+        Ok(permit) => permit,
+        Err(error) => {
             task.status = TransferStatus::Cancelled;
-            emit_transfer(&app, task);
+            task.resumable = false;
+            task.bytes_per_second = 0;
+            task.error = (error.code != "TRANSFER-CANCELLED").then_some(error.message);
+            sink.emit_task(task);
             return;
         }
     };
     task.status = TransferStatus::Scanning;
-    emit_transfer(&app, task.clone());
+    sink.emit_task(task.clone());
     let started = Instant::now();
-    let result = execute_transfer_job(&app, &handle, &mut task, &mut cancellation, started).await;
-    drop(permit);
+    let result = execute_transfer_job(
+        sink,
+        &handle,
+        &mut task,
+        &mut signal,
+        &limit_atomic,
+        permit,
+        started,
+    )
+    .await;
     match result {
         Ok(()) if task.errors.is_empty() => task.status = TransferStatus::Completed,
         Ok(()) => {
             task.status = TransferStatus::Failed;
             task.error = Some(format!("{} 个项目失败", task.errors.len()));
         }
-        Err(error) if error.code == "TRANSFER-CANCELLED" => task.status = TransferStatus::Cancelled,
+        Err(error)
+            if error.code == "TRANSFER-CANCELLED" || error.code == "SFTP-CONFLICT-CANCELLED" =>
+        {
+            task.status = TransferStatus::Cancelled;
+        }
         Err(error) => {
             task.status = TransferStatus::Failed;
             task.error = Some(error.message);
         }
     }
+    task.resumable = false;
+    task.bytes_per_second = 0;
     task.current_path = None;
     task.elapsed_seconds = started.elapsed().as_secs();
-    app.state::<crate::diagnostics::DiagnosticLog>().record(
-        "sftp-transfer",
-        task.error.as_deref(),
-        &format!(
-            "session={} direction={:?} status={:?} bytes={}",
-            task.session_id, task.direction, task.status, task.transferred_bytes
-        ),
-    );
-    emit_transfer(&app, task);
+    sink.record_diagnostic(&task);
+    sink.emit_task(task);
+}
+
+async fn wait_until_resumed(
+    sink: &TransferSink,
+    task: &mut TransferTask,
+    signal: &mut watch::Receiver<TransferSignal>,
+    emit_running: bool,
+) -> Result<(), AppError> {
+    loop {
+        let state = *signal.borrow_and_update();
+        match state {
+            TransferSignal::Running => {
+                if emit_running && !matches!(task.status, TransferStatus::Running) {
+                    task.status = TransferStatus::Running;
+                    sink.emit_task(task.clone());
+                }
+                return Ok(());
+            }
+            TransferSignal::Paused => {
+                task.status = TransferStatus::Paused;
+                task.bytes_per_second = 0;
+                sink.emit_task(task.clone());
+                if signal.changed().await.is_err() {
+                    return Err(cancelled_error());
+                }
+            }
+            TransferSignal::Cancelled => return Err(cancelled_error()),
+        }
+    }
+}
+
+async fn acquire_permit_or_pause(
+    sink: &TransferSink,
+    task: &mut TransferTask,
+    signal: &mut watch::Receiver<TransferSignal>,
+    emit_running: bool,
+) -> Result<TransferPermit, AppError> {
+    loop {
+        wait_until_resumed(sink, task, signal, emit_running).await?;
+        let mut acquired = std::pin::pin!(sink.limiter().acquire());
+        tokio::select! {
+            result = &mut acquired => {
+                if *signal.borrow() == TransferSignal::Cancelled {
+                    return Err(cancelled_error());
+                }
+                if *signal.borrow() == TransferSignal::Paused {
+                    drop(result);
+                    continue;
+                }
+                return result;
+            }
+            changed = signal.changed() => {
+                if changed.is_err() || *signal.borrow() == TransferSignal::Cancelled {
+                    return Err(cancelled_error());
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2668,6 +3081,7 @@ struct TransferItem {
     source: String,
     target: String,
     kind: TransferItemKind,
+    size: u64,
     modified_at: Option<u32>,
 }
 
@@ -2680,27 +3094,40 @@ struct TransferPlan {
 }
 
 async fn execute_transfer_job(
-    app: &AppHandle,
+    sink: &TransferSink,
     handle: &client::Handle<VerifiedHandler>,
     task: &mut TransferTask,
-    cancellation: &mut oneshot::Receiver<()>,
+    signal: &mut watch::Receiver<TransferSignal>,
+    limit_atomic: &Arc<AtomicU64>,
+    initial_permit: TransferPermit,
     started: Instant,
 ) -> Result<(), AppError> {
     let plan = match task.direction {
-        TransferDirection::Upload => scan_local_sources(task, cancellation).await?,
-        TransferDirection::Download => scan_remote_sources(handle, task, cancellation).await?,
+        TransferDirection::Upload => scan_local_sources(task, signal).await?,
+        TransferDirection::Download => scan_remote_sources(handle, task, signal).await?,
     };
     task.total_files = plan.files;
     task.total_directories = plan.directories;
     task.total_bytes = Some(plan.bytes);
     task.skipped_files = plan.skipped;
     task.status = TransferStatus::Running;
-    emit_transfer(app, task.clone());
+    sink.emit_task(task.clone());
+
+    let mut permit = Some(initial_permit);
+    let mut effective_policy = task.conflict_policy;
 
     for item in plan.items {
-        if cancellation.try_recv().is_ok() {
+        if *signal.borrow() == TransferSignal::Cancelled {
             return Err(cancelled_error());
         }
+        if *signal.borrow() == TransferSignal::Paused {
+            permit.take();
+            permit = Some(acquire_permit_or_pause(sink, task, signal, true).await?);
+        }
+        if permit.is_none() {
+            permit = Some(acquire_permit_or_pause(sink, task, signal, true).await?);
+        }
+
         task.current_path = Some(item.source.clone());
         task.source = item.source.clone();
         task.target = item.target.clone();
@@ -2716,15 +3143,36 @@ async fn execute_transfer_job(
                     })
             }
             (TransferDirection::Upload, TransferItemKind::File) => {
-                let target =
-                    resolve_remote_conflict(handle, &item.target, task.conflict_policy).await?;
+                let target = resolve_remote_conflict(
+                    sink,
+                    handle,
+                    task,
+                    &item,
+                    &mut effective_policy,
+                    signal,
+                )
+                .await?;
                 if let Some(target) = target {
                     task.target = target;
-                    let result = upload_file(app, handle, task, true, cancellation, started).await;
-                    if result.is_ok() {
+                    let active_permit = permit
+                        .take()
+                        .expect("transfer permit held before starting file upload");
+                    let (outcome, next_permit) = upload_file_resumable(
+                        sink,
+                        handle,
+                        task,
+                        item.modified_at,
+                        signal,
+                        limit_atomic,
+                        active_permit,
+                        started,
+                    )
+                    .await;
+                    permit = next_permit;
+                    if outcome.is_ok() {
                         set_remote_modified_time(handle, &task.target, item.modified_at).await
                     } else {
-                        result
+                        outcome
                     }
                 } else {
                     task.skipped_files += 1;
@@ -2732,15 +3180,36 @@ async fn execute_transfer_job(
                 }
             }
             (TransferDirection::Download, TransferItemKind::File) => {
-                let target = resolve_local_conflict(&item.target, task.conflict_policy).await?;
+                let target = resolve_local_conflict(
+                    sink,
+                    handle,
+                    task,
+                    &item,
+                    &mut effective_policy,
+                    signal,
+                )
+                .await?;
                 if let Some(target) = target {
                     task.target = target;
-                    let result =
-                        download_file(app, handle, task, true, cancellation, started).await;
-                    if result.is_ok() {
+                    let active_permit = permit
+                        .take()
+                        .expect("transfer permit held before starting file download");
+                    let (outcome, next_permit) = download_file_resumable(
+                        sink,
+                        handle,
+                        task,
+                        item.modified_at,
+                        signal,
+                        limit_atomic,
+                        active_permit,
+                        started,
+                    )
+                    .await;
+                    permit = next_permit;
+                    if outcome.is_ok() {
                         set_local_modified_time(task.target.clone(), item.modified_at).await
                     } else {
-                        result
+                        outcome
                     }
                 } else {
                     task.skipped_files += 1;
@@ -2751,7 +3220,13 @@ async fn execute_transfer_job(
         match result {
             Ok(()) if item.kind == TransferItemKind::Directory => task.completed_directories += 1,
             Ok(()) => task.completed_files += 1,
-            Err(error) if error.code == "TRANSFER-CANCELLED" => return Err(error),
+            Err(error)
+                if error.code == "TRANSFER-CANCELLED"
+                    || error.code == "SFTP-CONFLICT-CANCELLED"
+                    || error.code == "SFTP-CONFLICT-TIMEOUT" =>
+            {
+                return Err(error)
+            }
             Err(error) => {
                 if task.errors.len() < 20 {
                     task.errors.push(format!(
@@ -2762,7 +3237,7 @@ async fn execute_transfer_job(
             }
         }
         task.elapsed_seconds = started.elapsed().as_secs();
-        update_transfer_progress(app, task, started);
+        update_transfer_progress(sink, task, started);
     }
     Ok(())
 }
@@ -2783,7 +3258,7 @@ fn transfer_source_name(source: &str, direction: TransferDirection) -> Option<St
 
 async fn scan_local_sources(
     task: &TransferTask,
-    cancellation: &mut oneshot::Receiver<()>,
+    signal: &watch::Receiver<TransferSignal>,
 ) -> Result<TransferPlan, AppError> {
     const MAX_DEPTH: usize = 64;
     const MAX_ENTRIES: usize = 100_000;
@@ -2806,7 +3281,7 @@ async fn scan_local_sources(
         skipped: 0,
     };
     while let Some((source, target, depth)) = pending.pop() {
-        if cancellation.try_recv().is_ok() {
+        if *signal.borrow() == TransferSignal::Cancelled {
             return Err(cancelled_error());
         }
         if depth > MAX_DEPTH || plan.items.len() >= MAX_ENTRIES || pending.len() > 10_000 {
@@ -2838,6 +3313,7 @@ async fn scan_local_sources(
                 source: source.display().to_string(),
                 target: target.clone(),
                 kind: TransferItemKind::Directory,
+                size: 0,
                 modified_at: modified_timestamp(&metadata),
             });
             let mut entries = tokio::fs::read_dir(&source).await.map_err(|error| {
@@ -2864,6 +3340,7 @@ async fn scan_local_sources(
                 source: source.display().to_string(),
                 target,
                 kind: TransferItemKind::File,
+                size: metadata.len(),
                 modified_at: modified_timestamp(&metadata),
             });
         } else {
@@ -2878,7 +3355,7 @@ async fn scan_local_sources(
 async fn scan_remote_sources(
     handle: &client::Handle<VerifiedHandler>,
     task: &TransferTask,
-    cancellation: &mut oneshot::Receiver<()>,
+    signal: &watch::Receiver<TransferSignal>,
 ) -> Result<TransferPlan, AppError> {
     const MAX_DEPTH: usize = 64;
     const MAX_ENTRIES: usize = 100_000;
@@ -2902,7 +3379,7 @@ async fn scan_remote_sources(
         skipped: 0,
     };
     while let Some((source, target, depth)) = pending.pop() {
-        if cancellation.try_recv().is_ok() {
+        if *signal.borrow() == TransferSignal::Cancelled {
             let _ = sftp.close().await;
             return Err(cancelled_error());
         }
@@ -2930,6 +3407,7 @@ async fn scan_remote_sources(
                     source: source.clone(),
                     target: target.display().to_string(),
                     kind: TransferItemKind::Directory,
+                    size: 0,
                     modified_at: metadata.mtime,
                 });
                 let child_prefix = format!("{}/", source.trim_end_matches('/'));
@@ -2958,6 +3436,7 @@ async fn scan_remote_sources(
                     source,
                     target: target.display().to_string(),
                     kind: TransferItemKind::File,
+                    size,
                     modified_at: metadata.mtime,
                 });
             }
@@ -2987,6 +3466,13 @@ fn modified_timestamp(metadata: &std::fs::Metadata) -> Option<u32> {
         .as_secs()
         .try_into()
         .ok()
+}
+
+fn format_unix_mtime(mtime: Option<u32>) -> Option<String> {
+    mtime.and_then(|secs| {
+        chrono::DateTime::<chrono::Utc>::from_timestamp(i64::from(secs), 0)
+            .map(|dt| dt.to_rfc3339())
+    })
 }
 
 async fn set_remote_modified_time(
@@ -3077,20 +3563,163 @@ async fn ensure_remote_directory(
     result
 }
 
+struct ConflictPromptMetadata<'a> {
+    source_path: &'a str,
+    target_path: &'a str,
+    source_size: Option<u64>,
+    target_size: Option<u64>,
+    source_modified_at: Option<String>,
+    target_modified_at: Option<String>,
+}
+
+async fn prompt_conflict_decision(
+    sink: &TransferSink,
+    task: &mut TransferTask,
+    metadata: ConflictPromptMetadata<'_>,
+    effective_policy: &mut TransferConflictPolicy,
+    signal: &mut watch::Receiver<TransferSignal>,
+) -> Result<TransferConflictPolicy, AppError> {
+    let ConflictPromptMetadata {
+        source_path,
+        target_path,
+        source_size,
+        target_size,
+        source_modified_at,
+        target_modified_at,
+    } = metadata;
+    let pending = sink.broker().register(&task.session_id, &task.id)?;
+    let prompt_id = pending.prompt_id().to_owned();
+    let previous_status = task.status;
+    task.status = TransferStatus::WaitingConflict;
+    task.bytes_per_second = 0;
+    sink.emit_task(task.clone());
+    sink.emit_conflict(TransferConflictPromptPayload {
+        prompt_id,
+        session_id: task.session_id.clone(),
+        task_id: task.id.clone(),
+        direction: task.direction,
+        source_path: source_path.to_owned(),
+        target_path: target_path.to_owned(),
+        source_size,
+        target_size,
+        source_modified_at,
+        target_modified_at,
+    });
+
+    let mut wait_fut = std::pin::pin!(pending.wait());
+    let mut timeout_fut = std::pin::pin!(tokio::time::sleep(CONFLICT_PROMPT_TIMEOUT));
+    let resolution = loop {
+        tokio::select! {
+            result = &mut wait_fut => break result?,
+            _ = &mut timeout_fut => {
+                let _ = sink.broker().cancel_task(&task.id);
+                return Err(AppError::sftp_conflict(
+                    "SFTP-CONFLICT-TIMEOUT",
+                    "等待传输冲突确认超时，任务已中止",
+                    target_path,
+                    true,
+                ));
+            }
+            changed = signal.changed() => {
+                if changed.is_err() || *signal.borrow() == TransferSignal::Cancelled {
+                    let _ = sink.broker().cancel_task(&task.id);
+                    return Err(cancelled_error());
+                }
+            }
+        }
+    };
+
+    task.status = if matches!(previous_status, TransferStatus::Paused) {
+        TransferStatus::Paused
+    } else {
+        TransferStatus::Running
+    };
+    sink.emit_task(task.clone());
+
+    let chosen = match resolution.action {
+        TransferConflictAction::Overwrite => TransferConflictPolicy::Overwrite,
+        TransferConflictAction::Skip => TransferConflictPolicy::Skip,
+        TransferConflictAction::Rename => TransferConflictPolicy::Rename,
+        TransferConflictAction::Cancel => {
+            return Err(AppError::sftp_conflict(
+                "SFTP-CONFLICT-CANCELLED",
+                "传输因目标文件冲突已取消",
+                target_path,
+                false,
+            ));
+        }
+    };
+    if resolution.apply_to_all {
+        *effective_policy = chosen;
+    }
+    Ok(chosen)
+}
+
 async fn resolve_remote_conflict(
+    sink: &TransferSink,
     handle: &client::Handle<VerifiedHandler>,
+    task: &mut TransferTask,
+    item: &TransferItem,
+    effective_policy: &mut TransferConflictPolicy,
+    signal: &mut watch::Receiver<TransferSignal>,
+) -> Result<Option<String>, AppError> {
+    let sftp = open_transfer_sftp(handle).await?;
+    let existing = match sftp.metadata(item.target.clone()).await {
+        Ok(attrs) => Some(attrs),
+        Err(russh_sftp::client::error::Error::Status(status))
+            if status.status_code == russh_sftp::protocol::StatusCode::NoSuchFile =>
+        {
+            None
+        }
+        Err(error) => {
+            let _ = sftp.close().await;
+            return Err(map_sftp_error(error));
+        }
+    };
+    let Some(target_attrs) = existing else {
+        let _ = sftp.close().await;
+        return Ok(Some(item.target.clone()));
+    };
+
+    let policy = if matches!(effective_policy, TransferConflictPolicy::Ask) {
+        let _ = sftp.close().await;
+        let decision = prompt_conflict_decision(
+            sink,
+            task,
+            ConflictPromptMetadata {
+                source_path: &item.source,
+                target_path: &item.target,
+                source_size: Some(item.size),
+                target_size: target_attrs.size,
+                source_modified_at: format_unix_mtime(item.modified_at),
+                target_modified_at: format_unix_mtime(target_attrs.mtime),
+            },
+            effective_policy,
+            signal,
+        )
+        .await?;
+        let sftp_reopened = open_transfer_sftp(handle).await?;
+        let result = apply_remote_conflict_policy(&sftp_reopened, &item.target, decision).await;
+        let _ = sftp_reopened.close().await;
+        return result;
+    } else {
+        *effective_policy
+    };
+
+    let result = apply_remote_conflict_policy(&sftp, &item.target, policy).await;
+    let _ = sftp.close().await;
+    result
+}
+
+async fn apply_remote_conflict_policy(
+    sftp: &SftpSession,
     target: &str,
     policy: TransferConflictPolicy,
 ) -> Result<Option<String>, AppError> {
-    let sftp = open_transfer_sftp(handle).await?;
-    let exists = sftp
-        .try_exists(target.to_owned())
-        .await
-        .map_err(map_sftp_error)?;
-    let result = if !exists || matches!(policy, TransferConflictPolicy::Overwrite) {
-        Some(target.to_owned())
+    if matches!(policy, TransferConflictPolicy::Overwrite) {
+        Ok(Some(target.to_owned()))
     } else if matches!(policy, TransferConflictPolicy::Skip) {
-        None
+        Ok(None)
     } else if matches!(policy, TransferConflictPolicy::Rename) {
         let mut selected = None;
         for index in 1..=999 {
@@ -3104,23 +3733,61 @@ async fn resolve_remote_conflict(
                 break;
             }
         }
-        Some(
-            selected
-                .ok_or_else(|| AppError::sftp("TRANSFER-CONFLICT", "无法生成无冲突名称", target))?,
-        )
+        Ok(Some(selected.ok_or_else(|| {
+            AppError::sftp("TRANSFER-CONFLICT", "无法生成无冲突名称", target)
+        })?))
     } else {
-        let _ = sftp.close().await;
-        return Err(AppError::sftp(
+        Err(AppError::sftp(
             "TRANSFER-CONFLICT",
             "目标已存在，请选择覆盖、跳过或自动重命名",
             target,
-        ));
-    };
-    let _ = sftp.close().await;
-    Ok(result)
+        ))
+    }
 }
 
 async fn resolve_local_conflict(
+    sink: &TransferSink,
+    _handle: &client::Handle<VerifiedHandler>,
+    task: &mut TransferTask,
+    item: &TransferItem,
+    effective_policy: &mut TransferConflictPolicy,
+    signal: &mut watch::Receiver<TransferSignal>,
+) -> Result<Option<String>, AppError> {
+    let exists = tokio::fs::try_exists(&item.target).await.map_err(|error| {
+        AppError::sftp("LOCAL-WRITE-FAILED", "无法检查本地目标", error.to_string())
+    })?;
+    if !exists {
+        return Ok(Some(item.target.clone()));
+    }
+    let policy = if matches!(effective_policy, TransferConflictPolicy::Ask) {
+        let target_meta = tokio::fs::metadata(&item.target).await.ok();
+        let target_size = target_meta.as_ref().map(|m| m.len());
+        let target_mtime = target_meta
+            .as_ref()
+            .and_then(modified_timestamp)
+            .and_then(|ts| format_unix_mtime(Some(ts)));
+        prompt_conflict_decision(
+            sink,
+            task,
+            ConflictPromptMetadata {
+                source_path: &item.source,
+                target_path: &item.target,
+                source_size: Some(item.size),
+                target_size,
+                source_modified_at: format_unix_mtime(item.modified_at),
+                target_modified_at: target_mtime,
+            },
+            effective_policy,
+            signal,
+        )
+        .await?
+    } else {
+        *effective_policy
+    };
+    resolve_local_conflict_policy(&item.target, policy).await
+}
+
+async fn resolve_local_conflict_policy(
     target: &str,
     policy: TransferConflictPolicy,
 ) -> Result<Option<String>, AppError> {
@@ -3213,170 +3880,510 @@ fn backup_local_path(target: &std::path::Path, task_id: &str) -> std::path::Path
     target.with_file_name(format!(".{name}.terminalt-{task_id}.backup"))
 }
 
-fn update_transfer_progress(app: &AppHandle, task: &mut TransferTask, started: Instant) {
+fn update_transfer_progress(sink: &TransferSink, task: &mut TransferTask, started: Instant) {
     let elapsed = started.elapsed().as_secs_f64();
     task.bytes_per_second = if elapsed > 0.0 {
         (task.transferred_bytes as f64 / elapsed) as u64
     } else {
         0
     };
-    emit_transfer(app, task.clone());
+    sink.emit_task(task.clone());
 }
 
-async fn upload_file(
-    app: &AppHandle,
+fn chunk_size_for_limit(limit_kbps: u64) -> usize {
+    if limit_kbps == 0 {
+        128 * 1024
+    } else {
+        ((limit_kbps * 1024) / 4).clamp(4096, 128 * 1024) as usize
+    }
+}
+
+async fn throttle_chunk(
+    bytes: usize,
+    chunk_started: Instant,
+    limit_kbps: u64,
+    signal: &mut watch::Receiver<TransferSignal>,
+) -> Option<TransferSignal> {
+    if limit_kbps == 0 || bytes == 0 {
+        return None;
+    }
+    let bytes_per_sec = (limit_kbps as f64) * 1024.0;
+    let target = Duration::from_secs_f64((bytes as f64) / bytes_per_sec);
+    let elapsed = chunk_started.elapsed();
+    if target <= elapsed {
+        return None;
+    }
+    let delay = target - elapsed;
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => None,
+        changed = signal.changed() => {
+            if changed.is_err() {
+                Some(TransferSignal::Cancelled)
+            } else {
+                Some(*signal.borrow())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ResumeCheckpoint {
+    offset: u64,
+    source_size: u64,
+    source_mtime: Option<u32>,
+}
+
+enum SegmentOutcome {
+    Eof,
+    Paused(u64),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_file_resumable(
+    sink: &TransferSink,
     handle: &client::Handle<VerifiedHandler>,
     task: &mut TransferTask,
-    overwrite: bool,
-    cancellation: &mut oneshot::Receiver<()>,
+    expected_mtime: Option<u32>,
+    signal: &mut watch::Receiver<TransferSignal>,
+    limit_atomic: &Arc<AtomicU64>,
+    initial_permit: TransferPermit,
     started: Instant,
-) -> Result<(), AppError> {
-    let mut local = tokio::fs::File::open(&task.source).await.map_err(|error| {
-        AppError::sftp("LOCAL-READ-FAILED", "无法读取本地文件", error.to_string())
-    })?;
-    let _ = local.metadata().await.map_err(|error| {
-        AppError::sftp(
-            "LOCAL-READ-FAILED",
-            "无法读取本地文件信息",
-            error.to_string(),
-        )
-    })?;
-    let sftp = open_transfer_sftp(handle).await?;
-    if !overwrite
-        && sftp
-            .try_exists(task.target.clone())
-            .await
-            .map_err(map_sftp_error)?
-    {
-        return Err(AppError::sftp(
-            "TRANSFER-TARGET-EXISTS",
-            "远端已存在同名文件，请确认覆盖",
-            task.target.clone(),
-        ));
-    }
+) -> (Result<(), AppError>, Option<TransferPermit>) {
     let temporary = temporary_remote_path(&task.target, &task.id);
-    let mut remote = sftp
-        .create(temporary.clone())
-        .await
-        .map_err(map_sftp_error)?;
-    let mut buffer = vec![0_u8; 128 * 1024];
-    let mut last_progress = Instant::now();
-    let result: Result<(), AppError> = async {
-        loop {
-            let read = tokio::select! {
-                value = local.read(&mut buffer) => value.map_err(|error| AppError::sftp("LOCAL-READ-FAILED", "读取本地文件失败", error.to_string()))?,
-                _ = &mut *cancellation => return Err(cancelled_error()),
-            };
-            if read == 0 { return Ok(()); }
-            tokio::select! {
-                value = remote.write_all(&buffer[..read]) => value.map_err(|error| AppError::sftp("SFTP-WRITE-FAILED", "写入远端文件失败", error.to_string()))?,
-                _ = &mut *cancellation => return Err(cancelled_error()),
-            }
-            task.transferred_bytes += read as u64;
-            if last_progress.elapsed() >= Duration::from_millis(100) {
-                update_transfer_progress(app, task, started);
-                last_progress = Instant::now();
+    let mut permit = Some(initial_permit);
+    let mut checkpoint: Option<ResumeCheckpoint> = None;
+
+    loop {
+        if permit.is_none() {
+            match acquire_permit_or_pause(sink, task, signal, true).await {
+                Ok(acquired) => permit = Some(acquired),
+                Err(error) => {
+                    if checkpoint.is_some() {
+                        if let Ok(cleanup_sftp) = open_transfer_sftp(handle).await {
+                            let _ = cleanup_sftp.remove_file(temporary).await;
+                            let _ = cleanup_sftp.close().await;
+                        }
+                    }
+                    return (Err(error), None);
+                }
             }
         }
-    }.await;
-    let _ = remote.shutdown().await;
-    if result.is_ok() {
-        if let Err(error) =
-            replace_remote_file(&sftp, &temporary, &task.target, &task.id, overwrite).await
-        {
-            if let Err(cleanup) = sftp.remove_file(temporary).await {
-                log::warn!("remote transfer cleanup failed: {cleanup}");
+
+        let mut local = match tokio::fs::File::open(&task.source).await {
+            Ok(file) => file,
+            Err(error) => {
+                return (
+                    Err(AppError::sftp(
+                        "LOCAL-READ-FAILED",
+                        "无法读取本地文件",
+                        error.to_string(),
+                    )),
+                    permit,
+                );
             }
-            let _ = sftp.close().await;
-            return Err(error);
+        };
+        let local_meta = match local.metadata().await {
+            Ok(meta) => meta,
+            Err(error) => {
+                return (
+                    Err(AppError::sftp(
+                        "LOCAL-READ-FAILED",
+                        "无法读取本地文件信息",
+                        error.to_string(),
+                    )),
+                    permit,
+                );
+            }
+        };
+        let source_size = local_meta.len();
+        let source_mtime = modified_timestamp(&local_meta).or(expected_mtime);
+
+        let sftp = match open_transfer_sftp(handle).await {
+            Ok(sftp) => sftp,
+            Err(error) => return (Err(error), permit),
+        };
+
+        let mut file_offset = 0_u64;
+        let mut remote = if let Some(cp) = checkpoint.take() {
+            let remote_part_ok = sftp
+                .metadata(temporary.clone())
+                .await
+                .ok()
+                .and_then(|meta| meta.size)
+                == Some(cp.offset);
+            if remote_part_ok && cp.source_size == source_size && cp.source_mtime == source_mtime {
+                if let Err(error) = local.seek(SeekFrom::Start(cp.offset)).await {
+                    let _ = sftp.close().await;
+                    return (
+                        Err(AppError::sftp(
+                            "LOCAL-READ-FAILED",
+                            "断点续传定位本地文件失败",
+                            error.to_string(),
+                        )),
+                        permit,
+                    );
+                }
+                match sftp
+                    .open_with_flags(temporary.clone(), OpenFlags::WRITE)
+                    .await
+                {
+                    Ok(mut file) => {
+                        if let Err(error) = file.seek(SeekFrom::Start(cp.offset)).await {
+                            let _ = sftp.close().await;
+                            return (
+                                Err(AppError::sftp(
+                                    "SFTP-WRITE-FAILED",
+                                    "断点续传定位远端临时文件失败",
+                                    error.to_string(),
+                                )),
+                                permit,
+                            );
+                        }
+                        file_offset = cp.offset;
+                        file
+                    }
+                    Err(error) => {
+                        let _ = sftp.close().await;
+                        return (Err(map_sftp_error(error)), permit);
+                    }
+                }
+            } else {
+                task.transferred_bytes = task.transferred_bytes.saturating_sub(cp.offset);
+                match sftp.create(temporary.clone()).await {
+                    Ok(file) => file,
+                    Err(error) => {
+                        let _ = sftp.close().await;
+                        return (Err(map_sftp_error(error)), permit);
+                    }
+                }
+            }
+        } else {
+            match sftp.create(temporary.clone()).await {
+                Ok(file) => file,
+                Err(error) => {
+                    let _ = sftp.close().await;
+                    return (Err(map_sftp_error(error)), permit);
+                }
+            }
+        };
+
+        let mut buffer = vec![0_u8; 128 * 1024];
+        let mut last_progress = Instant::now();
+        let segment_result: Result<SegmentOutcome, AppError> = async {
+            loop {
+                match *signal.borrow() {
+                    TransferSignal::Paused => return Ok(SegmentOutcome::Paused(file_offset)),
+                    TransferSignal::Cancelled => return Err(cancelled_error()),
+                    TransferSignal::Running => {}
+                }
+                let limit_kbps = limit_atomic.load(Ordering::Relaxed);
+                task.bandwidth_limit_kbps = limit_kbps;
+                let chunk_len = chunk_size_for_limit(limit_kbps);
+                let chunk_started = Instant::now();
+                let read = tokio::select! {
+                    value = local.read(&mut buffer[..chunk_len]) => value.map_err(|error| AppError::sftp("LOCAL-READ-FAILED", "读取本地文件失败", error.to_string()))?,
+                    changed = signal.changed() => {
+                        if changed.is_err() || *signal.borrow() == TransferSignal::Cancelled {
+                            return Err(cancelled_error());
+                        }
+                        if *signal.borrow() == TransferSignal::Paused {
+                            return Ok(SegmentOutcome::Paused(file_offset));
+                        }
+                        continue;
+                    }
+                };
+                if read == 0 {
+                    return Ok(SegmentOutcome::Eof);
+                }
+                tokio::select! {
+                    value = remote.write_all(&buffer[..read]) => value.map_err(|error| AppError::sftp("SFTP-WRITE-FAILED", "写入远端文件失败", error.to_string()))?,
+                    changed = signal.changed() => {
+                        if changed.is_err() || *signal.borrow() == TransferSignal::Cancelled {
+                            return Err(cancelled_error());
+                        }
+                        if *signal.borrow() == TransferSignal::Paused {
+                            return Ok(SegmentOutcome::Paused(file_offset));
+                        }
+                        continue;
+                    }
+                }
+                file_offset += read as u64;
+                task.transferred_bytes += read as u64;
+                if last_progress.elapsed() >= Duration::from_millis(100) {
+                    update_transfer_progress(sink, task, started);
+                    last_progress = Instant::now();
+                }
+                if let Some(sig) = throttle_chunk(read, chunk_started, limit_kbps, signal).await {
+                    match sig {
+                        TransferSignal::Paused => return Ok(SegmentOutcome::Paused(file_offset)),
+                        TransferSignal::Cancelled => return Err(cancelled_error()),
+                        TransferSignal::Running => {}
+                    }
+                }
+            }
         }
-    } else if let Err(error) = sftp.remove_file(temporary).await {
-        let _ = sftp.close().await;
-        return Err(AppError::sftp(
-            "TRANSFER-TEMP-CLEANUP-FAILED",
-            "传输失败且无法清理远端临时文件",
-            error.to_string(),
-        ));
+        .await;
+
+        let _ = remote.shutdown().await;
+        drop(remote);
+        drop(local);
+
+        match segment_result {
+            Ok(SegmentOutcome::Eof) => {
+                let replace_outcome =
+                    replace_remote_file(&sftp, &temporary, &task.target, &task.id, true).await;
+                if let Err(error) = replace_outcome {
+                    let _ = sftp.remove_file(temporary).await;
+                    let _ = sftp.close().await;
+                    return (Err(error), permit);
+                }
+                let _ = sftp.close().await;
+                return (Ok(()), permit);
+            }
+            Ok(SegmentOutcome::Paused(offset)) => {
+                let _ = sftp.close().await;
+                permit.take();
+                checkpoint = Some(ResumeCheckpoint {
+                    offset,
+                    source_size,
+                    source_mtime,
+                });
+                continue;
+            }
+            Err(error) => {
+                if let Err(cleanup) = sftp.remove_file(temporary).await {
+                    log::warn!("remote transfer cleanup failed: {cleanup}");
+                }
+                let _ = sftp.close().await;
+                return (Err(error), permit);
+            }
+        }
     }
-    let _ = sftp.close().await;
-    result
 }
 
-async fn download_file(
-    app: &AppHandle,
+#[allow(clippy::too_many_arguments)]
+async fn download_file_resumable(
+    sink: &TransferSink,
     handle: &client::Handle<VerifiedHandler>,
     task: &mut TransferTask,
-    overwrite: bool,
-    cancellation: &mut oneshot::Receiver<()>,
+    expected_mtime: Option<u32>,
+    signal: &mut watch::Receiver<TransferSignal>,
+    limit_atomic: &Arc<AtomicU64>,
+    initial_permit: TransferPermit,
     started: Instant,
-) -> Result<(), AppError> {
+) -> (Result<(), AppError>, Option<TransferPermit>) {
     let target = std::path::PathBuf::from(&task.target);
-    if !overwrite
-        && tokio::fs::try_exists(&target).await.map_err(|error| {
-            AppError::sftp("LOCAL-WRITE-FAILED", "无法检查本地目标", error.to_string())
-        })?
-    {
-        return Err(AppError::sftp(
-            "TRANSFER-TARGET-EXISTS",
-            "本地已存在同名文件，请确认覆盖",
-            task.target.clone(),
-        ));
-    }
     let temporary = temporary_local_path(&target, &task.id);
-    let sftp = open_transfer_sftp(handle).await?;
-    sftp.metadata(task.source.clone())
-        .await
-        .map_err(map_sftp_error)?;
-    let mut remote = sftp
-        .open(task.source.clone())
-        .await
-        .map_err(map_sftp_error)?;
-    let mut local = tokio::fs::File::create(&temporary).await.map_err(|error| {
-        AppError::sftp(
-            "LOCAL-WRITE-FAILED",
-            "无法创建本地临时文件",
-            error.to_string(),
-        )
-    })?;
-    let mut buffer = vec![0_u8; 128 * 1024];
-    let mut last_progress = Instant::now();
-    let result: Result<(), AppError> = async {
-        loop {
-            let read = tokio::select! {
-                value = remote.read(&mut buffer) => value.map_err(|error| AppError::sftp("SFTP-READ-FAILED", "读取远端文件失败", error.to_string()))?,
-                _ = &mut *cancellation => return Err(cancelled_error()),
-            };
-            if read == 0 { return Ok(()); }
-            tokio::select! {
-                value = local.write_all(&buffer[..read]) => value.map_err(|error| AppError::sftp("LOCAL-WRITE-FAILED", "写入本地文件失败", error.to_string()))?,
-                _ = &mut *cancellation => return Err(cancelled_error()),
-            }
-            task.transferred_bytes += read as u64;
-            if last_progress.elapsed() >= Duration::from_millis(100) {
-                update_transfer_progress(app, task, started);
-                last_progress = Instant::now();
+    let mut permit = Some(initial_permit);
+    let mut checkpoint: Option<ResumeCheckpoint> = None;
+
+    loop {
+        if permit.is_none() {
+            match acquire_permit_or_pause(sink, task, signal, true).await {
+                Ok(acquired) => permit = Some(acquired),
+                Err(error) => {
+                    if checkpoint.is_some() {
+                        let _ = tokio::fs::remove_file(&temporary).await;
+                    }
+                    return (Err(error), None);
+                }
             }
         }
-    }.await;
-    let _ = local.shutdown().await;
-    if result.is_ok() {
-        if let Err(error) = replace_local_file(&temporary, &target, &task.id, overwrite).await {
-            if let Err(cleanup) = tokio::fs::remove_file(&temporary).await {
-                log::warn!("local transfer cleanup failed: {cleanup}");
+
+        let sftp = match open_transfer_sftp(handle).await {
+            Ok(sftp) => sftp,
+            Err(error) => return (Err(error), permit),
+        };
+        let remote_meta = match sftp.metadata(task.source.clone()).await {
+            Ok(meta) => meta,
+            Err(error) => {
+                let _ = sftp.close().await;
+                return (Err(map_sftp_error(error)), permit);
             }
-            let _ = sftp.close().await;
-            return Err(error);
+        };
+        let source_size = remote_meta.size.unwrap_or(0);
+        let source_mtime = remote_meta.mtime.or(expected_mtime);
+
+        let mut remote = match sftp.open(task.source.clone()).await {
+            Ok(file) => file,
+            Err(error) => {
+                let _ = sftp.close().await;
+                return (Err(map_sftp_error(error)), permit);
+            }
+        };
+
+        let mut file_offset = 0_u64;
+        let mut local = if let Some(cp) = checkpoint.take() {
+            let local_part_ok = tokio::fs::metadata(&temporary)
+                .await
+                .ok()
+                .map(|meta| meta.len())
+                == Some(cp.offset);
+            if local_part_ok && cp.source_size == source_size && cp.source_mtime == source_mtime {
+                if let Err(error) = remote.seek(SeekFrom::Start(cp.offset)).await {
+                    let _ = sftp.close().await;
+                    return (
+                        Err(AppError::sftp(
+                            "SFTP-READ-FAILED",
+                            "断点续传定位远端文件失败",
+                            error.to_string(),
+                        )),
+                        permit,
+                    );
+                }
+                match tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&temporary)
+                    .await
+                {
+                    Ok(mut file) => {
+                        if let Err(error) = file.seek(SeekFrom::Start(cp.offset)).await {
+                            let _ = sftp.close().await;
+                            return (
+                                Err(AppError::sftp(
+                                    "LOCAL-WRITE-FAILED",
+                                    "断点续传定位本地临时文件失败",
+                                    error.to_string(),
+                                )),
+                                permit,
+                            );
+                        }
+                        file_offset = cp.offset;
+                        file
+                    }
+                    Err(error) => {
+                        let _ = sftp.close().await;
+                        return (
+                            Err(AppError::sftp(
+                                "LOCAL-WRITE-FAILED",
+                                "无法打开本地断点临时文件",
+                                error.to_string(),
+                            )),
+                            permit,
+                        );
+                    }
+                }
+            } else {
+                task.transferred_bytes = task.transferred_bytes.saturating_sub(cp.offset);
+                match tokio::fs::File::create(&temporary).await {
+                    Ok(file) => file,
+                    Err(error) => {
+                        let _ = sftp.close().await;
+                        return (
+                            Err(AppError::sftp(
+                                "LOCAL-WRITE-FAILED",
+                                "无法创建本地临时文件",
+                                error.to_string(),
+                            )),
+                            permit,
+                        );
+                    }
+                }
+            }
+        } else {
+            match tokio::fs::File::create(&temporary).await {
+                Ok(file) => file,
+                Err(error) => {
+                    let _ = sftp.close().await;
+                    return (
+                        Err(AppError::sftp(
+                            "LOCAL-WRITE-FAILED",
+                            "无法创建本地临时文件",
+                            error.to_string(),
+                        )),
+                        permit,
+                    );
+                }
+            }
+        };
+
+        let mut buffer = vec![0_u8; 128 * 1024];
+        let mut last_progress = Instant::now();
+        let segment_result: Result<SegmentOutcome, AppError> = async {
+            loop {
+                match *signal.borrow() {
+                    TransferSignal::Paused => return Ok(SegmentOutcome::Paused(file_offset)),
+                    TransferSignal::Cancelled => return Err(cancelled_error()),
+                    TransferSignal::Running => {}
+                }
+                let limit_kbps = limit_atomic.load(Ordering::Relaxed);
+                task.bandwidth_limit_kbps = limit_kbps;
+                let chunk_len = chunk_size_for_limit(limit_kbps);
+                let chunk_started = Instant::now();
+                let read = tokio::select! {
+                    value = remote.read(&mut buffer[..chunk_len]) => value.map_err(|error| AppError::sftp("SFTP-READ-FAILED", "读取远端文件失败", error.to_string()))?,
+                    changed = signal.changed() => {
+                        if changed.is_err() || *signal.borrow() == TransferSignal::Cancelled {
+                            return Err(cancelled_error());
+                        }
+                        if *signal.borrow() == TransferSignal::Paused {
+                            return Ok(SegmentOutcome::Paused(file_offset));
+                        }
+                        continue;
+                    }
+                };
+                if read == 0 {
+                    return Ok(SegmentOutcome::Eof);
+                }
+                tokio::select! {
+                    value = local.write_all(&buffer[..read]) => value.map_err(|error| AppError::sftp("LOCAL-WRITE-FAILED", "写入本地文件失败", error.to_string()))?,
+                    changed = signal.changed() => {
+                        if changed.is_err() || *signal.borrow() == TransferSignal::Cancelled {
+                            return Err(cancelled_error());
+                        }
+                        if *signal.borrow() == TransferSignal::Paused {
+                            return Ok(SegmentOutcome::Paused(file_offset));
+                        }
+                        continue;
+                    }
+                }
+                file_offset += read as u64;
+                task.transferred_bytes += read as u64;
+                if last_progress.elapsed() >= Duration::from_millis(100) {
+                    update_transfer_progress(sink, task, started);
+                    last_progress = Instant::now();
+                }
+                if let Some(sig) = throttle_chunk(read, chunk_started, limit_kbps, signal).await {
+                    match sig {
+                        TransferSignal::Paused => return Ok(SegmentOutcome::Paused(file_offset)),
+                        TransferSignal::Cancelled => return Err(cancelled_error()),
+                        TransferSignal::Running => {}
+                    }
+                }
+            }
         }
-    } else if let Err(error) = tokio::fs::remove_file(&temporary).await {
+        .await;
+
+        let _ = local.shutdown().await;
+        drop(local);
+        drop(remote);
         let _ = sftp.close().await;
-        return Err(AppError::sftp(
-            "TRANSFER-TEMP-CLEANUP-FAILED",
-            "传输失败且无法清理本地临时文件",
-            error.to_string(),
-        ));
+
+        match segment_result {
+            Ok(SegmentOutcome::Eof) => {
+                if let Err(error) = replace_local_file(&temporary, &target, &task.id, true).await {
+                    let _ = tokio::fs::remove_file(&temporary).await;
+                    return (Err(error), permit);
+                }
+                return (Ok(()), permit);
+            }
+            Ok(SegmentOutcome::Paused(offset)) => {
+                permit.take();
+                checkpoint = Some(ResumeCheckpoint {
+                    offset,
+                    source_size,
+                    source_mtime,
+                });
+                continue;
+            }
+            Err(error) => {
+                if let Err(cleanup) = tokio::fs::remove_file(&temporary).await {
+                    log::warn!("local transfer cleanup failed: {cleanup}");
+                }
+                return (Err(error), permit);
+            }
+        }
     }
-    let _ = sftp.close().await;
-    result
 }
 
 async fn replace_remote_file(
@@ -3520,8 +4527,8 @@ mod operations_productivity_tests {
 mod sftp_tests {
     use super::{
         backup_local_path, conflict_name, join_remote_path, new_transfer_task, parent_remote_path,
-        replace_local_file, resolve_local_conflict, scan_local_sources, set_local_modified_time,
-        temporary_local_path,
+        replace_local_file, resolve_local_conflict_policy, scan_local_sources,
+        set_local_modified_time, temporary_local_path, TransferSignal,
     };
     use crate::models::{TransferConflictPolicy, TransferDirection};
 
@@ -3587,9 +4594,10 @@ mod sftp_tests {
             vec![root.display().to_string()],
             "/deploy".to_owned(),
             TransferConflictPolicy::Rename,
+            0,
         );
-        let (_cancel, mut cancellation) = tokio::sync::oneshot::channel();
-        let plan = scan_local_sources(&task, &mut cancellation).await.unwrap();
+        let (_tx, signal) = tokio::sync::watch::channel(TransferSignal::Running);
+        let plan = scan_local_sources(&task, &signal).await.unwrap();
         assert_eq!(plan.files, 1001);
         assert_eq!(plan.directories, 112);
         assert!(plan
@@ -3617,23 +4625,25 @@ mod sftp_tests {
         let target = directory.path().join("report.txt");
         std::fs::write(&target, b"existing").unwrap();
         let target = target.display().to_string();
-        assert!(resolve_local_conflict(&target, TransferConflictPolicy::Ask)
-            .await
-            .is_err());
+        assert!(
+            resolve_local_conflict_policy(&target, TransferConflictPolicy::Ask)
+                .await
+                .is_err()
+        );
         assert_eq!(
-            resolve_local_conflict(&target, TransferConflictPolicy::Skip)
+            resolve_local_conflict_policy(&target, TransferConflictPolicy::Skip)
                 .await
                 .unwrap(),
             None
         );
         assert_eq!(
-            resolve_local_conflict(&target, TransferConflictPolicy::Overwrite)
+            resolve_local_conflict_policy(&target, TransferConflictPolicy::Overwrite)
                 .await
                 .unwrap(),
             Some(target.clone())
         );
         assert!(
-            resolve_local_conflict(&target, TransferConflictPolicy::Rename)
+            resolve_local_conflict_policy(&target, TransferConflictPolicy::Rename)
                 .await
                 .unwrap()
                 .unwrap()
@@ -3676,9 +4686,10 @@ mod sftp_tests {
             vec![source],
             "/deploy".to_owned(),
             TransferConflictPolicy::Ask,
+            0,
         );
-        let (_cancel, mut cancellation) = tokio::sync::oneshot::channel();
-        let error = match scan_local_sources(&task, &mut cancellation).await {
+        let (_tx, signal) = tokio::sync::watch::channel(TransferSignal::Running);
+        let error = match scan_local_sources(&task, &signal).await {
             Ok(_) => panic!("deep tree should be rejected"),
             Err(error) => error,
         };
@@ -3921,18 +4932,24 @@ mod tests {
         task::JoinSet,
     };
 
+    use sha2::{Digest, Sha256};
+
     use super::{
-        client_config, connect_authenticated, connect_authenticated_over_stream,
-        connect_route_authenticated, deploy_public_key_sftp, inspect_host_key,
-        AgentForwardEndpoint, ProbeHandler, TerminalCodec,
+        change_remote_ownership, client_config, connect_authenticated,
+        connect_authenticated_over_stream, connect_route_authenticated, create_remote_symlink,
+        deploy_public_key_sftp, inspect_host_key, new_transfer_task, read_remote_text,
+        run_transfer_with_sink, AgentForwardEndpoint, ProbeHandler, TerminalCodec, TransferSignal,
+        TransferSink,
     };
     use crate::{
         connection_pool::{ConnectionPool, PooledConnection},
         known_hosts::KnownHostsStore,
         models::{
             default_term_type, AuthType, ConnectionRequest, HostKeyStatus, JumpHostRequest,
-            SshAlgorithmPolicy, TerminalEncoding,
+            SshAlgorithmPolicy, TerminalEncoding, TransferConflictAction, TransferConflictPolicy,
+            TransferConflictResponse, TransferDirection, TransferStatus,
         },
+        transfer_registry::{TransferConflictBroker, TransferLimiter},
     };
 
     type RemoteForwardCancellations = Arc<Mutex<HashMap<(String, u32), oneshot::Sender<()>>>>;
@@ -3966,6 +4983,9 @@ mod tests {
     struct InMemorySftpState {
         dirs: HashMap<String, u32>,
         files: HashMap<String, (Vec<u8>, u32)>,
+        symlinks: HashMap<String, String>,
+        ownership: HashMap<String, (Option<u32>, Option<u32>)>,
+        mtimes: HashMap<String, u32>,
         handles: HashMap<String, (String, bool, Vec<u8>)>,
         next_handle: u64,
     }
@@ -4007,11 +5027,16 @@ mod tests {
             path: String,
         ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
             let state = self.state.lock().await;
+            let (uid, gid) = state.ownership.get(&path).copied().unwrap_or((None, None));
+            let mtime = state.mtimes.get(&path).copied();
             if let Some(perms) = state.dirs.get(&path) {
                 return Ok(russh_sftp::protocol::Attrs {
                     id,
                     attrs: russh_sftp::protocol::FileAttributes {
                         permissions: Some(*perms | 0o040000),
+                        uid,
+                        gid,
+                        mtime,
                         ..Default::default()
                     },
                 });
@@ -4022,9 +5047,27 @@ mod tests {
                     attrs: russh_sftp::protocol::FileAttributes {
                         size: Some(data.len() as u64),
                         permissions: Some(*perms | 0o100000),
+                        uid,
+                        gid,
+                        mtime,
                         ..Default::default()
                     },
                 });
+            }
+            if let Some(target) = state.symlinks.get(&path) {
+                if let Some((data, perms)) = state.files.get(target) {
+                    return Ok(russh_sftp::protocol::Attrs {
+                        id,
+                        attrs: russh_sftp::protocol::FileAttributes {
+                            size: Some(data.len() as u64),
+                            permissions: Some(*perms | 0o100000),
+                            uid,
+                            gid,
+                            mtime,
+                            ..Default::default()
+                        },
+                    });
+                }
             }
             Err(russh_sftp::protocol::StatusCode::NoSuchFile)
         }
@@ -4034,7 +5077,58 @@ mod tests {
             id: u32,
             path: String,
         ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
+            let state = self.state.lock().await;
+            if state.symlinks.contains_key(&path) {
+                let (uid, gid) = state.ownership.get(&path).copied().unwrap_or((None, None));
+                return Ok(russh_sftp::protocol::Attrs {
+                    id,
+                    attrs: russh_sftp::protocol::FileAttributes {
+                        permissions: Some(0o120777),
+                        uid,
+                        gid,
+                        ..Default::default()
+                    },
+                });
+            }
+            drop(state);
             self.stat(id, path).await
+        }
+
+        async fn symlink(
+            &mut self,
+            id: u32,
+            first_arg: String,
+            second_arg: String,
+        ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            // Mirrors OpenSSH sftp-server reversed wire fields: (target_path, link_path).
+            let mut state = self.state.lock().await;
+            state.symlinks.insert(second_arg, first_arg);
+            Ok(russh_sftp::protocol::Status {
+                id,
+                status_code: russh_sftp::protocol::StatusCode::Ok,
+                error_message: "ok".to_owned(),
+                language_tag: "en".to_owned(),
+            })
+        }
+
+        async fn readlink(
+            &mut self,
+            id: u32,
+            path: String,
+        ) -> Result<russh_sftp::protocol::Name, Self::Error> {
+            let state = self.state.lock().await;
+            let target = state
+                .symlinks
+                .get(&path)
+                .cloned()
+                .ok_or(russh_sftp::protocol::StatusCode::NoSuchFile)?;
+            Ok(russh_sftp::protocol::Name {
+                id,
+                files: vec![russh_sftp::protocol::File::new(
+                    target,
+                    russh_sftp::protocol::FileAttributes::default(),
+                )],
+            })
         }
 
         async fn mkdir(
@@ -4062,14 +5156,28 @@ mod tests {
             attrs: russh_sftp::protocol::FileAttributes,
         ) -> Result<russh_sftp::protocol::Status, Self::Error> {
             let mut state = self.state.lock().await;
+            let exists = state.dirs.contains_key(&path) || state.files.contains_key(&path);
+            if !exists {
+                return Err(russh_sftp::protocol::StatusCode::NoSuchFile);
+            }
             if let Some(perms) = attrs.permissions {
                 if let Some(dir_perms) = state.dirs.get_mut(&path) {
                     *dir_perms = perms & 0o7777;
                 } else if let Some((_, file_perms)) = state.files.get_mut(&path) {
                     *file_perms = perms & 0o7777;
-                } else {
-                    return Err(russh_sftp::protocol::StatusCode::NoSuchFile);
                 }
+            }
+            if attrs.uid.is_some() || attrs.gid.is_some() {
+                let entry = state.ownership.entry(path.clone()).or_insert((None, None));
+                if let Some(uid) = attrs.uid {
+                    entry.0 = Some(uid);
+                }
+                if let Some(gid) = attrs.gid {
+                    entry.1 = Some(gid);
+                }
+            }
+            if let Some(mtime) = attrs.mtime {
+                state.mtimes.insert(path, mtime);
             }
             Ok(russh_sftp::protocol::Status {
                 id,
@@ -4089,12 +5197,21 @@ mod tests {
             let mut state = self.state.lock().await;
             let write_mode = pflags.contains(russh_sftp::protocol::OpenFlags::WRITE)
                 || pflags.contains(russh_sftp::protocol::OpenFlags::CREATE);
+            let truncate = pflags.contains(russh_sftp::protocol::OpenFlags::TRUNCATE);
             let buffer = if write_mode {
-                state.files.insert(
-                    filename.clone(),
-                    (Vec::new(), attrs.permissions.unwrap_or(0o644) & 0o7777),
-                );
-                Vec::new()
+                if truncate || !state.files.contains_key(&filename) {
+                    state.files.insert(
+                        filename.clone(),
+                        (Vec::new(), attrs.permissions.unwrap_or(0o644) & 0o7777),
+                    );
+                    Vec::new()
+                } else {
+                    state
+                        .files
+                        .get(&filename)
+                        .map(|(data, _)| data.clone())
+                        .unwrap_or_default()
+                }
             } else {
                 let (data, _) = state
                     .files
@@ -5554,6 +6671,502 @@ mod tests {
                 .unwrap();
             assert_eq!(String::from_utf8_lossy(content).lines().count(), 1);
         }
+
+        if let Some(session) = sftp {
+            let _ = session.close().await;
+        }
+        handle
+            .disconnect(russh::Disconnect::ByApplication, "test complete", "")
+            .await
+            .unwrap();
+        server_task.abort();
+    }
+
+    async fn start_sftp_loopback_server(
+        sftp_state: Arc<Mutex<InMemorySftpState>>,
+    ) -> (std::net::SocketAddr, String, tokio::task::JoinHandle<()>) {
+        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let fingerprint = host_key
+            .public_key()
+            .fingerprint(HashAlg::Sha256)
+            .to_string();
+        let mut srv = TestServer {
+            sftp_state: Some(sftp_state),
+            ..TestServer::default()
+        };
+        let config = Arc::new(server::Config {
+            auth_rejection_time: Duration::from_millis(1),
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            keys: vec![host_key],
+            ..Default::default()
+        });
+        let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = socket.local_addr().unwrap();
+        drop(socket);
+        let server_task = tokio::spawn(async move {
+            let _ = srv.run_on_address(config, address).await;
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        (address, fingerprint, server_task)
+    }
+
+    #[tokio::test]
+    async fn sftp_pause_and_resume_upload_preserves_sha256_and_cancel_cleans_part() {
+        let sftp_state = Arc::new(Mutex::new(InMemorySftpState::default()));
+        {
+            sftp_state
+                .lock()
+                .await
+                .dirs
+                .insert("/home/terminalt".to_owned(), 0o755);
+        }
+        let (address, fingerprint, server_task) =
+            start_sftp_loopback_server(Arc::clone(&sftp_state)).await;
+        let mut conn = request(address, AuthType::Password);
+        let (handle, _, _, _) = connect_authenticated(&mut conn, &fingerprint, None)
+            .await
+            .unwrap();
+        let handle = Arc::new(handle);
+
+        let dir = tempfile::tempdir().unwrap();
+        let source_path = dir.path().join("payload.bin");
+        let payload: Vec<u8> = (0..(320 * 1024)).map(|i| ((i * 31) % 251) as u8).collect();
+        let expected_digest = Sha256::digest(&payload).to_vec();
+        std::fs::write(&source_path, &payload).unwrap();
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let conflicts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let limiter = Arc::new(TransferLimiter::new(2));
+        let broker = Arc::new(TransferConflictBroker::default());
+        let sink = TransferSink::Test {
+            events: Arc::clone(&events),
+            conflicts,
+            limiter: Arc::clone(&limiter),
+            broker,
+        };
+
+        // Throttle to 64 KB/s so we deterministically catch mid-transfer pause.
+        let task = new_transfer_task(
+            "sess-1",
+            TransferDirection::Upload,
+            vec![source_path.display().to_string()],
+            "/home/terminalt".to_owned(),
+            TransferConflictPolicy::Overwrite,
+            64,
+        );
+        let task_id = task.id.clone();
+        let (signal_tx, signal_rx) = tokio::sync::watch::channel(TransferSignal::Running);
+        let limit_atomic = Arc::new(std::sync::atomic::AtomicU64::new(64));
+
+        let runner = tokio::spawn({
+            let sink = sink.clone();
+            let handle = Arc::clone(&handle);
+            let limit_atomic = Arc::clone(&limit_atomic);
+            async move {
+                run_transfer_with_sink(&sink, handle, task, signal_rx, limit_atomic).await;
+            }
+        });
+
+        let part_path = format!("/home/terminalt/payload.bin.terminalt-{task_id}.part");
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if sftp_state.lock().await.files.contains_key(&part_path) {
+                break;
+            }
+        }
+        assert!(sftp_state.lock().await.files.contains_key(&part_path));
+        signal_tx.send(TransferSignal::Paused).unwrap();
+
+        let mut paused_seen = false;
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|t| t.status == TransferStatus::Paused)
+            {
+                paused_seen = true;
+                break;
+            }
+        }
+        assert!(paused_seen, "expected task to enter Paused status");
+        assert_eq!(limiter.active_permits(), 0);
+        assert!(sftp_state.lock().await.files.contains_key(&part_path));
+
+        // Lift throttle and resume
+        limit_atomic.store(0, std::sync::atomic::Ordering::Relaxed);
+        signal_tx.send(TransferSignal::Running).unwrap();
+        runner.await.unwrap();
+
+        let final_status = events.lock().unwrap().last().unwrap().status;
+        assert_eq!(final_status, TransferStatus::Completed);
+        let uploaded = sftp_state
+            .lock()
+            .await
+            .files
+            .get("/home/terminalt/payload.bin")
+            .unwrap()
+            .0
+            .clone();
+        assert_eq!(Sha256::digest(&uploaded).to_vec(), expected_digest);
+
+        // Also test cancel while paused cleans up .part
+        let task2 = new_transfer_task(
+            "sess-1",
+            TransferDirection::Upload,
+            vec![source_path.display().to_string()],
+            "/home/terminalt".to_owned(),
+            TransferConflictPolicy::Overwrite,
+            32,
+        );
+        let task2_id = task2.id.clone();
+        let part2_path = format!("/home/terminalt/payload.bin.terminalt-{task2_id}.part");
+        let (signal2_tx, signal2_rx) = tokio::sync::watch::channel(TransferSignal::Running);
+        let runner2 = tokio::spawn({
+            let sink = sink.clone();
+            let handle = Arc::clone(&handle);
+            let limit2 = Arc::new(std::sync::atomic::AtomicU64::new(32));
+            async move {
+                run_transfer_with_sink(&sink, handle, task2, signal2_rx, limit2).await;
+            }
+        });
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if sftp_state.lock().await.files.contains_key(&part2_path) {
+                break;
+            }
+        }
+        signal2_tx.send(TransferSignal::Paused).unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        signal2_tx.send(TransferSignal::Cancelled).unwrap();
+        runner2.await.unwrap();
+        assert!(!sftp_state.lock().await.files.contains_key(&part2_path));
+
+        handle
+            .disconnect(russh::Disconnect::ByApplication, "test complete", "")
+            .await
+            .unwrap();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn sftp_pause_and_resume_download_preserves_sha256() {
+        let sftp_state = Arc::new(Mutex::new(InMemorySftpState::default()));
+        let payload: Vec<u8> = (0..(280 * 1024)).map(|i| ((i * 17) % 253) as u8).collect();
+        let expected_digest = Sha256::digest(&payload).to_vec();
+        {
+            let mut guard = sftp_state.lock().await;
+            guard.dirs.insert("/home/terminalt".to_owned(), 0o755);
+            guard.files.insert(
+                "/home/terminalt/remote.bin".to_owned(),
+                (payload.clone(), 0o644),
+            );
+            guard
+                .mtimes
+                .insert("/home/terminalt/remote.bin".to_owned(), 1_700_000_000);
+        }
+        let (address, fingerprint, server_task) =
+            start_sftp_loopback_server(Arc::clone(&sftp_state)).await;
+        let mut conn = request(address, AuthType::Password);
+        let (handle, _, _, _) = connect_authenticated(&mut conn, &fingerprint, None)
+            .await
+            .unwrap();
+        let handle = Arc::new(handle);
+
+        let dir = tempfile::tempdir().unwrap();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let conflicts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let limiter = Arc::new(TransferLimiter::new(2));
+        let broker = Arc::new(TransferConflictBroker::default());
+        let sink = TransferSink::Test {
+            events: Arc::clone(&events),
+            conflicts,
+            limiter: Arc::clone(&limiter),
+            broker,
+        };
+
+        let task = new_transfer_task(
+            "sess-dl",
+            TransferDirection::Download,
+            vec!["/home/terminalt/remote.bin".to_owned()],
+            dir.path().display().to_string(),
+            TransferConflictPolicy::Overwrite,
+            64,
+        );
+        let task_id = task.id.clone();
+        let part_file = dir
+            .path()
+            .join(format!(".remote.bin.terminalt-{task_id}.part"));
+        let (signal_tx, signal_rx) = tokio::sync::watch::channel(TransferSignal::Running);
+        let limit_atomic = Arc::new(std::sync::atomic::AtomicU64::new(64));
+
+        let runner = tokio::spawn({
+            let sink = sink.clone();
+            let handle = Arc::clone(&handle);
+            let limit_atomic = Arc::clone(&limit_atomic);
+            async move {
+                run_transfer_with_sink(&sink, handle, task, signal_rx, limit_atomic).await;
+            }
+        });
+
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if part_file.exists() {
+                break;
+            }
+        }
+        signal_tx.send(TransferSignal::Paused).unwrap();
+        let mut paused_seen = false;
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|t| t.status == TransferStatus::Paused)
+            {
+                paused_seen = true;
+                break;
+            }
+        }
+        assert!(paused_seen);
+        assert!(part_file.exists());
+
+        limit_atomic.store(0, std::sync::atomic::Ordering::Relaxed);
+        signal_tx.send(TransferSignal::Running).unwrap();
+        runner.await.unwrap();
+
+        let downloaded = std::fs::read(dir.path().join("remote.bin")).unwrap();
+        assert_eq!(Sha256::digest(&downloaded).to_vec(), expected_digest);
+        assert!(!part_file.exists());
+
+        handle
+            .disconnect(russh::Disconnect::ByApplication, "test complete", "")
+            .await
+            .unwrap();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn sftp_interactive_ask_conflict_supports_apply_all_and_cancel() {
+        let sftp_state = Arc::new(Mutex::new(InMemorySftpState::default()));
+        {
+            let mut guard = sftp_state.lock().await;
+            guard.dirs.insert("/home/terminalt".to_owned(), 0o755);
+            guard.files.insert(
+                "/home/terminalt/a.txt".to_owned(),
+                (b"old-a".to_vec(), 0o644),
+            );
+            guard.files.insert(
+                "/home/terminalt/b.txt".to_owned(),
+                (b"old-b".to_vec(), 0o644),
+            );
+        }
+        let (address, fingerprint, server_task) =
+            start_sftp_loopback_server(Arc::clone(&sftp_state)).await;
+        let mut conn = request(address, AuthType::Password);
+        let (handle, _, _, _) = connect_authenticated(&mut conn, &fingerprint, None)
+            .await
+            .unwrap();
+        let handle = Arc::new(handle);
+
+        let dir = tempfile::tempdir().unwrap();
+        let a_local = dir.path().join("a.txt");
+        let b_local = dir.path().join("b.txt");
+        std::fs::write(&a_local, b"new-a").unwrap();
+        std::fs::write(&b_local, b"new-b").unwrap();
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let conflicts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let limiter = Arc::new(TransferLimiter::new(2));
+        let broker = Arc::new(TransferConflictBroker::default());
+        let sink = TransferSink::Test {
+            events: Arc::clone(&events),
+            conflicts: Arc::clone(&conflicts),
+            limiter,
+            broker: Arc::clone(&broker),
+        };
+
+        let task = new_transfer_task(
+            "sess-ask",
+            TransferDirection::Upload,
+            vec![a_local.display().to_string(), b_local.display().to_string()],
+            "/home/terminalt".to_owned(),
+            TransferConflictPolicy::Ask,
+            0,
+        );
+        let (_tx, signal_rx) = tokio::sync::watch::channel(TransferSignal::Running);
+        let limit = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+        let runner = tokio::spawn({
+            let sink = sink.clone();
+            let handle = Arc::clone(&handle);
+            async move {
+                run_transfer_with_sink(&sink, handle, task, signal_rx, limit).await;
+            }
+        });
+
+        let mut prompt = None;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            if let Some(first) = conflicts.lock().unwrap().first().cloned() {
+                prompt = Some(first);
+                break;
+            }
+        }
+        let prompt = prompt.expect("expected conflict prompt for first conflicting file");
+        assert!(events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t.status == TransferStatus::WaitingConflict));
+
+        // Choose Rename with apply_to_all=true -> should resolve both a.txt and b.txt with only 1 prompt!
+        broker
+            .respond(TransferConflictResponse {
+                prompt_id: prompt.prompt_id,
+                task_id: prompt.task_id,
+                action: TransferConflictAction::Rename,
+                apply_to_all: true,
+            })
+            .unwrap();
+        runner.await.unwrap();
+
+        assert_eq!(conflicts.lock().unwrap().len(), 1);
+        let guard = sftp_state.lock().await;
+        assert_eq!(
+            guard.files.get("/home/terminalt/a.txt").unwrap().0,
+            b"old-a"
+        );
+        assert_eq!(
+            guard.files.get("/home/terminalt/b.txt").unwrap().0,
+            b"old-b"
+        );
+        assert_eq!(
+            guard.files.get("/home/terminalt/a (1).txt").unwrap().0,
+            b"new-a"
+        );
+        assert_eq!(
+            guard.files.get("/home/terminalt/b (1).txt").unwrap().0,
+            b"new-b"
+        );
+        drop(guard);
+
+        handle
+            .disconnect(russh::Disconnect::ByApplication, "test complete", "")
+            .await
+            .unwrap();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn sftp_symlink_and_chown_work_over_loopback() {
+        let sftp_state = Arc::new(Mutex::new(InMemorySftpState::default()));
+        {
+            let mut guard = sftp_state.lock().await;
+            guard.dirs.insert("/home/terminalt".to_owned(), 0o755);
+            guard.files.insert(
+                "/home/terminalt/app.conf".to_owned(),
+                (b"port=8080\n".to_vec(), 0o644),
+            );
+        }
+        let (address, fingerprint, server_task) =
+            start_sftp_loopback_server(Arc::clone(&sftp_state)).await;
+        let mut conn = request(address, AuthType::Password);
+        let (handle, _, _, _) = connect_authenticated(&mut conn, &fingerprint, None)
+            .await
+            .unwrap();
+
+        let mut sftp = None;
+        create_remote_symlink(
+            &handle,
+            &mut sftp,
+            "/home/terminalt".to_owned(),
+            "current.conf".to_owned(),
+            "/home/terminalt/app.conf".to_owned(),
+        )
+        .await
+        .unwrap();
+
+        // Duplicate symlink name should be rejected
+        let dup_err = create_remote_symlink(
+            &handle,
+            &mut sftp,
+            "/home/terminalt".to_owned(),
+            "current.conf".to_owned(),
+            "/home/terminalt/app.conf".to_owned(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(dup_err.code, "SFTP-TARGET-EXISTS");
+
+        change_remote_ownership(
+            &handle,
+            &mut sftp,
+            vec!["/home/terminalt/app.conf".to_owned()],
+            Some(1001),
+            Some(1002),
+            false,
+        )
+        .await
+        .unwrap();
+
+        {
+            let guard = sftp_state.lock().await;
+            assert_eq!(
+                guard
+                    .symlinks
+                    .get("/home/terminalt/current.conf")
+                    .map(String::as_str),
+                Some("/home/terminalt/app.conf")
+            );
+            assert_eq!(
+                guard.ownership.get("/home/terminalt/app.conf"),
+                Some(&(Some(1001), Some(1002)))
+            );
+        }
+
+        if let Some(session) = sftp {
+            let _ = session.close().await;
+        }
+        handle
+            .disconnect(russh::Disconnect::ByApplication, "test complete", "")
+            .await
+            .unwrap();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn sftp_large_text_file_returns_truncated_readonly_preview() {
+        let sftp_state = Arc::new(Mutex::new(InMemorySftpState::default()));
+        let mut big = "日志内容 line\n".repeat(90_000);
+        big.push_str("tail");
+        let total = big.len() as u64;
+        assert!(total > 1024 * 1024);
+        {
+            let mut guard = sftp_state.lock().await;
+            guard.dirs.insert("/var/log".to_owned(), 0o755);
+            guard
+                .files
+                .insert("/var/log/huge.log".to_owned(), (big.into_bytes(), 0o644));
+        }
+        let (address, fingerprint, server_task) =
+            start_sftp_loopback_server(Arc::clone(&sftp_state)).await;
+        let mut conn = request(address, AuthType::Password);
+        let (handle, _, _, _) = connect_authenticated(&mut conn, &fingerprint, None)
+            .await
+            .unwrap();
+
+        let mut sftp = None;
+        let preview = read_remote_text(&handle, &mut sftp, "/var/log/huge.log".to_owned())
+            .await
+            .unwrap();
+        assert!(preview.truncated);
+        assert!(preview.read_only);
+        assert_eq!(preview.total_size, total);
+        assert!(preview.size <= 1024 * 1024);
+        assert_eq!(preview.line_ending, "lf");
 
         if let Some(session) = sftp {
             let _ = session.close().await;

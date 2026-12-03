@@ -171,6 +171,16 @@ pub struct RemoteTextFile {
     pub path: String,
     pub content: String,
     pub size: u64,
+    #[serde(default)]
+    pub total_size: u64,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub line_ending: String,
+    #[serde(default)]
+    pub encoding: String,
     pub modified_at: Option<String>,
     pub permission_mode: Option<u32>,
     pub version: String,
@@ -210,12 +220,14 @@ pub enum TransferConflictPolicy {
     Rename,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum TransferStatus {
     Queued,
     Scanning,
     Running,
+    Paused,
+    WaitingConflict,
     Completed,
     Failed,
     Cancelled,
@@ -244,6 +256,10 @@ pub struct TransferTask {
     pub bytes_per_second: u64,
     pub current_path: Option<String>,
     pub elapsed_seconds: u64,
+    #[serde(default)]
+    pub bandwidth_limit_kbps: u64,
+    #[serde(default)]
+    pub resumable: bool,
     pub status: TransferStatus,
     pub error: Option<String>,
     pub errors: Vec<String>,
@@ -253,6 +269,125 @@ pub struct TransferTask {
 #[serde(rename_all = "camelCase")]
 pub struct TransferProgressPayload {
     pub task: TransferTask,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum TransferConflictAction {
+    Overwrite,
+    Skip,
+    Rename,
+    Cancel,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferConflictPromptPayload {
+    pub prompt_id: String,
+    pub session_id: String,
+    pub task_id: String,
+    pub direction: TransferDirection,
+    pub source_path: String,
+    pub target_path: String,
+    pub source_size: Option<u64>,
+    pub target_size: Option<u64>,
+    pub source_modified_at: Option<String>,
+    pub target_modified_at: Option<String>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferConflictResponse {
+    pub prompt_id: String,
+    pub task_id: String,
+    pub action: TransferConflictAction,
+    #[serde(default)]
+    pub apply_to_all: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LocalEntryKind {
+    Directory,
+    File,
+    Symlink,
+    Other,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalDirectoryEntry {
+    pub name: String,
+    pub path: String,
+    pub kind: LocalEntryKind,
+    pub size: u64,
+    pub modified_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalDirectoryListing {
+    pub path: String,
+    pub parent_path: Option<String>,
+    pub entries: Vec<LocalDirectoryEntry>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpBookmark {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSftpBookmarkRequest {
+    pub id: Option<String>,
+    pub label: String,
+    pub path: String,
+    pub connection_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum RemoteWatchStatus {
+    Watching,
+    Syncing,
+    Synced,
+    Conflict,
+    Error,
+    Closed,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteWatchEntry {
+    pub watch_id: String,
+    pub session_id: String,
+    pub remote_path: String,
+    pub local_path: String,
+    pub status: RemoteWatchStatus,
+    pub last_synced_at: Option<String>,
+    pub error_code: Option<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteWatchStatusPayload {
+    pub entry: RemoteWatchEntry,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum RemoteWatchConflictAction {
+    Overwrite,
+    Reload,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]

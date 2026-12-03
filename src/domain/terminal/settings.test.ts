@@ -64,4 +64,26 @@ describe('terminal settings', () => {
     expect(resolveTerminalTheme(normalized).background).toBe('#112233')
     expect(resolveTerminalTheme(normalized).foreground).toBe('#f8f8f2')
   })
+
+  it('normalizes and clamps transfer and external editor settings', () => {
+    expect(normalizeTerminalSettings({
+      transferMaxConcurrency: 99,
+      transferBandwidthLimitKbps: -10,
+      externalEditorCommand: '  code  ',
+    })).toMatchObject({
+      transferMaxConcurrency: 8,
+      transferBandwidthLimitKbps: 0,
+      externalEditorCommand: 'code',
+    })
+
+    expect(normalizeTerminalSettings({
+      transferMaxConcurrency: 0,
+      transferBandwidthLimitKbps: 2_000_000,
+      externalEditorCommand: 'code\n--wait',
+    })).toMatchObject({
+      transferMaxConcurrency: 1,
+      transferBandwidthLimitKbps: 1_000_000,
+      externalEditorCommand: '',
+    })
+  })
 })
