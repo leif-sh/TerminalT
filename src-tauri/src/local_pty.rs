@@ -926,6 +926,14 @@ async fn start_or_restart_local_session(
     session_id: Option<String>,
 ) -> Result<SessionState, AppError> {
     let config = resolve_spawn_config(store, request)?;
+    spawn_local_pty_session(app, config, session_id).await
+}
+
+pub(crate) async fn spawn_local_pty_session(
+    app: AppHandle,
+    config: LocalSpawnConfig,
+    session_id: Option<String>,
+) -> Result<SessionState, AppError> {
     let session_id = session_id.unwrap_or_else(|| Uuid::new_v4().to_string());
     let spawn_config = config.clone();
     let instance = tokio::task::spawn_blocking(move || spawn_pty_instance(&spawn_config))

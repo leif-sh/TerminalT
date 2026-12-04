@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
-  closePane, countPanes, createEmptyTab, emptyWorkspace, persistedWorkspace,
-  resizeSplit, sanitizeWorkspace, splitPane,
+  closePane, countPanes, createEmptyTab, emptyWorkspace, leafNodes, persistedWorkspace,
+  resizeSplit, sanitizeWorkspace, splitPane, swapPanes,
 } from './types'
 
 describe('workspace layout tree', () => {
@@ -76,5 +76,43 @@ describe('workspace layout tree', () => {
 
   it('falls back to an empty workspace for an unsupported schema', () => {
     expect(sanitizeWorkspace({ schemaVersion: 99, tabs: [{ password: 'secret' }] })).toEqual(emptyWorkspace())
+  })
+
+  it('swaps panes in 2-pane and 4-pane trees and preserves serial refs', () => {
+    const tab = createEmptyTab('Swap')
+    const p1 = tab.activePaneId
+    let root = splitPane(tab.root, p1, 'horizontal', 'p2')
+    expect(leafNodes(root).map((l) => l.id)).toEqual([p1, 'p2'])
+    root = swapPanes(root, p1, 'p2')
+    expect(leafNodes(root).map((l) => l.id)).toEqual(['p2', p1])
+
+    root = splitPane(root, 'p2', 'vertical', 'p3')
+    root = splitPane(root, p1, 'vertical', 'p4')
+    const swapped4 = swapPanes(root, 'p3', 'p4')
+    expect(leafNodes(swapped4).map((l) => l.id)).toEqual(['p2', 'p4', p1, 'p3'])
+    expect(swapPanes(swapped4, 'p3', 'missing')).toEqual(swapped4)
+
+    const serialSnap = sanitizeWorkspace({
+      schemaVersion: 2,
+      activeTabId: 't-serial',
+      tabs: [{
+        id: 't-serial',
+        title: 'COM3',
+        activePaneId: 'p-serial',
+        root: {
+          type: 'leaf',
+          id: 'p-serial',
+          sessionRef: {
+            backendType: 'serial',
+            serialProfileId: 'sp-1',
+            title: 'COM3',
+            reconnect: { enabled: false, maxAttempts: 3, baseDelaySeconds: 2 },
+          },
+        },
+      }],
+      recentlyClosed: [],
+    })
+    expect(serialSnap.tabs).toHaveLength(1)
+    expect(leafNodes(serialSnap.tabs[0].root)[0].sessionRef?.backendType).toBe('serial')
   })
 })

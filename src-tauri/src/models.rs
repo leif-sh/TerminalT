@@ -14,6 +14,7 @@ pub enum SessionBackendKind {
     #[default]
     Ssh,
     LocalPty,
+    Serial,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -628,6 +629,8 @@ pub struct ConnectionRequest {
     pub auth_type: AuthType,
     pub password: Option<String>,
     pub private_key_path: Option<String>,
+    #[serde(default)]
+    pub certificate_path: Option<String>,
     pub private_key_passphrase: Option<String>,
     #[serde(default)]
     pub agent_key_fingerprint: Option<String>,
@@ -854,6 +857,10 @@ pub struct AgentIdentityInfo {
     pub fingerprint_sha256: String,
     pub algorithm: String,
     pub comment: String,
+    #[serde(default)]
+    pub is_certificate: bool,
+    #[serde(default)]
+    pub is_hardware_key: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -865,6 +872,8 @@ pub struct IdentityProfile {
     pub auth_type: AuthType,
     pub credential_ref: Option<String>,
     pub private_key_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_path: Option<String>,
     #[serde(default)]
     pub agent_key_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -883,6 +892,8 @@ pub struct SaveIdentityRequest {
     pub secret: Option<String>,
     pub remember_credential: bool,
     pub private_key_path: Option<String>,
+    #[serde(default)]
+    pub certificate_path: Option<String>,
     pub agent_key_fingerprint: Option<String>,
     pub note: Option<String>,
 }
@@ -1036,6 +1047,8 @@ pub struct ConnectionProfile {
     pub auth_type: AuthType,
     pub credential_ref: Option<String>,
     pub private_key_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_path: Option<String>,
     #[serde(default)]
     pub agent_key_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1084,6 +1097,8 @@ pub struct SaveConnectionRequest {
     pub secret: Option<String>,
     pub remember_credential: bool,
     pub private_key_path: Option<String>,
+    #[serde(default)]
+    pub certificate_path: Option<String>,
     pub agent_key_fingerprint: Option<String>,
     #[serde(default)]
     pub identity_id: Option<String>,
@@ -1317,6 +1332,197 @@ pub struct ConnectionProgressPayload {
     pub message: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SerialDataBits {
+    Five,
+    Six,
+    Seven,
+    #[default]
+    Eight,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SerialStopBits {
+    #[default]
+    One,
+    Two,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SerialParity {
+    #[default]
+    None,
+    Odd,
+    Even,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SerialFlowControl {
+    #[default]
+    None,
+    Software,
+    Hardware,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SerialPortInfo {
+    pub port_name: String,
+    pub description: Option<String>,
+    pub device_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SerialProfile {
+    pub id: String,
+    pub name: String,
+    pub port_name: String,
+    pub baud_rate: u32,
+    pub data_bits: SerialDataBits,
+    pub stop_bits: SerialStopBits,
+    pub parity: SerialParity,
+    pub flow_control: SerialFlowControl,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SerialProfileSnapshot {
+    pub schema_version: u16,
+    pub profiles: Vec<SerialProfile>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSerialProfileRequest {
+    pub id: Option<String>,
+    pub name: String,
+    pub port_name: String,
+    pub baud_rate: u32,
+    #[serde(default)]
+    pub data_bits: SerialDataBits,
+    #[serde(default)]
+    pub stop_bits: SerialStopBits,
+    #[serde(default)]
+    pub parity: SerialParity,
+    #[serde(default)]
+    pub flow_control: SerialFlowControl,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartSerialSessionRequest {
+    pub profile_id: Option<String>,
+    pub title: Option<String>,
+    pub port_name: String,
+    pub baud_rate: u32,
+    #[serde(default)]
+    pub data_bits: SerialDataBits,
+    #[serde(default)]
+    pub stop_bits: SerialStopBits,
+    #[serde(default)]
+    pub parity: SerialParity,
+    #[serde(default)]
+    pub flow_control: SerialFlowControl,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContainerRuntimeKind {
+    Docker,
+    Kubernetes,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerTarget {
+    pub id: String,
+    pub runtime: ContainerRuntimeKind,
+    pub name: String,
+    pub subtitle: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerDiscoveryResult {
+    pub docker_available: bool,
+    pub docker_error: Option<String>,
+    pub kubernetes_available: bool,
+    pub kubernetes_error: Option<String>,
+    pub targets: Vec<ContainerTarget>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartContainerSessionRequest {
+    pub runtime: ContainerRuntimeKind,
+    pub target_id: String,
+    pub namespace: Option<String>,
+    pub pod_name: Option<String>,
+    pub container_name: Option<String>,
+    pub shell: String,
+    pub title: Option<String>,
+    pub columns: u16,
+    pub rows: u16,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetachedSessionTransfer {
+    pub pane_id: String,
+    pub session_id: String,
+    pub title: String,
+    pub backend: SessionBackendKind,
+    pub status: SessionStatus,
+    pub started_at: String,
+    pub reconnect_source_json: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetachTabRequest {
+    pub tab_json: serde_json::Value,
+    pub title: String,
+    pub sessions: Vec<DetachedSessionTransfer>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetachedWindowInfo {
+    pub label: String,
+    pub title: String,
+    pub session_count: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeTabRequest {
+    pub window_label: String,
+    pub tab_json: serde_json::Value,
+    pub sessions: Vec<DetachedSessionTransfer>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrayActionPayload {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::{AuthType, ConnectionRequest, SendEnvEntry, SshAlgorithmPolicy, TerminalEncoding};
@@ -1330,6 +1536,7 @@ mod tests {
             auth_type: AuthType::Password,
             password: Some("secret".to_owned()),
             private_key_path: None,
+            certificate_path: None,
             private_key_passphrase: None,
             agent_key_fingerprint: None,
             proxy: None,

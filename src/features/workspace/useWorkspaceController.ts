@@ -3,17 +3,18 @@ import type { ManagedSession } from '../sessions/useSessionController'
 import {
   MAX_RECENTLY_CLOSED_TABS, closePane as closePaneInTree, countPanes, createEmptyTab,
   emptyWorkspace, findLeaf, leafNodes, persistedWorkspace, resizeSplit as resizeSplitInTree,
-  sanitizeWorkspace, splitPane as splitPaneInTree, updateLeaf,
-  type RestorableSessionRef, type SplitDirection, type WorkspaceRuntime, type WorkspaceSnapshot,
+  sanitizeWorkspace, splitPane as splitPaneInTree, swapPanes as swapPanesInTree, updateLeaf,
+  type RestorableSessionRef, type SplitDirection, type WorkspaceRuntime, type WorkspaceSnapshot, type WorkspaceTab,
 } from '../../domain/workspace/types'
 import { loadWorkspace, normalizeCommandError, saveWorkspace } from '../../lib/ipc'
 
 const emptyRuntime: WorkspaceRuntime = { sessionsByPane: {} }
 
-export function useWorkspaceController() {
+export function useWorkspaceController(options?: { detachedMode?: boolean }) {
+  const detachedMode = options?.detachedMode === true
   const [snapshot, setSnapshotState] = useState<WorkspaceSnapshot>(emptyWorkspace)
   const [runtime, setRuntime] = useState<WorkspaceRuntime>(emptyRuntime)
-  const [loaded, setLoaded] = useState(false)
+  const [loaded, setLoaded] = useState(detachedMode)
   const [warning, setWarning] = useState<string>()
   const [error, setError] = useState<string>()
   const snapshotRef = useRef(snapshot)
@@ -27,6 +28,7 @@ export function useWorkspaceController() {
   }, [])
 
   useEffect(() => {
+    if (detachedMode) return
     let disposed = false
     void loadWorkspace().then((result) => {
       if (disposed) return
@@ -39,15 +41,15 @@ export function useWorkspaceController() {
       if (!disposed) { setError(normalizeCommandError(cause).message); setLoaded(true) }
     })
     return () => { disposed = true }
-  }, [])
+  }, [detachedMode])
 
   useEffect(() => {
-    if (!loaded) return
+    if (!loaded || detachedMode) return
     const timer = window.setTimeout(() => {
       void saveWorkspace(persistedWorkspace(snapshot)).then(() => setError(undefined)).catch((cause) => setError(normalizeCommandError(cause).message))
     }, 300)
     return () => window.clearTimeout(timer)
-  }, [loaded, snapshot])
+  }, [detachedMode, loaded, snapshot])
 
   const activeTab = snapshot.tabs.find((tab) => tab.id === snapshot.activeTabId) ?? snapshot.tabs[0]
 
@@ -138,6 +140,44 @@ export function useWorkspaceController() {
     setSnapshot((current) => ({ ...current, tabs: current.tabs.map((tab) => tab.id === tabId ? { ...tab, root: resizeSplitInTree(tab.root, splitId, ratio) } : tab) }))
   }, [setSnapshot])
 
+  const swapPanes = useCallback((tabId: string, paneIdA: string, paneIdB: string) => {
+    setSnapshot((current) => ({
+      ...current,
+      tabs: current.tabs.map((tab) => (tab.id === tabId ? { ...tab, root: swapPanesInTree(tab.root, paneIdA, paneIdB) } : tab)),
+    }))
+  }, [setSnapshot])
+
+  const removeTabWithoutClosing = useCallback((tabId: string): string[] => {
+    const current = snapshotRef.current
+    const tab = current.tabs.find((candidate) => candidate.id === tabId)
+    if (!tab) return []
+    const paneIds = leafNodes(tab.root).map((leaf) => leaf.id)
+    const sessionIds = paneIds.map((id) => runtime.sessionsByPane[id]).filter((id): id is string => Boolean(id))
+    const index = current.tabs.findIndex((candidate) => candidate.id === tabId)
+    const tabs = current.tabs.filter((candidate) => candidate.id !== tabId)
+    setSnapshot({
+      ...current,
+      tabs,
+      activeTabId: current.activeTabId === tabId ? tabs[Math.min(index, tabs.length - 1)]?.id : current.activeTabId,
+    })
+    setRuntime((value) => {
+      const sessionsByPane = { ...value.sessionsByPane }
+      paneIds.forEach((id) => delete sessionsByPane[id])
+      return { sessionsByPane }
+    })
+    return sessionIds
+  }, [runtime.sessionsByPane, setSnapshot])
+
+  const adoptTab = useCallback((tab: WorkspaceTab, sessionsByPane: Record<string, string>) => {
+    setSnapshot((current) => {
+      const remaining = current.tabs.filter((candidate) => candidate.id !== tab.id)
+      return { ...current, tabs: [...remaining, tab], activeTabId: tab.id }
+    })
+    setRuntime((value) => ({
+      sessionsByPane: { ...value.sessionsByPane, ...sessionsByPane },
+    }))
+  }, [setSnapshot])
+
   const reorderTab = useCallback((fromId: string, toId: string) => {
     setSnapshot((current) => {
       const from = current.tabs.findIndex((tab) => tab.id === fromId); const to = current.tabs.findIndex((tab) => tab.id === toId)
@@ -179,7 +219,7 @@ export function useWorkspaceController() {
   return {
     snapshot, runtime, loaded, warning, error, activeTab,
     activateTab, activatePane, attachSession, splitActivePane, createTab, closePane, closeTab,
-    resizeSplit, reorderTab, restoreRecentlyClosed, applyPaneTemplate,
+    resizeSplit, swapPanes, removeTabWithoutClosing, adoptTab, reorderTab, restoreRecentlyClosed, applyPaneTemplate,
   }
 }
 

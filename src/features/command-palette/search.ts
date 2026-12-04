@@ -1,4 +1,5 @@
 import type { EnvironmentTag } from '../../domain/connection/types'
+import type { AppLocale } from '../../lib/i18n'
 
 export type PaletteItemKind = 'connection' | 'local' | 'tab' | 'command' | 'action'
 
@@ -14,12 +15,12 @@ export interface PaletteItem {
   run: () => void
 }
 
-export const PALETTE_KIND_LABEL: Record<PaletteItemKind, string> = {
-  tab: '活动标签',
-  local: '本地终端',
-  connection: '连接资产',
-  command: '快速命令',
-  action: '工作区操作',
+export const PALETTE_KIND_LABEL: Record<PaletteItemKind, Record<AppLocale, string>> = {
+  tab: { 'zh-CN': '活动标签', 'en-US': 'Tab' },
+  local: { 'zh-CN': '本地/设备', 'en-US': 'Local/Dev' },
+  connection: { 'zh-CN': '连接资产', 'en-US': 'Host' },
+  command: { 'zh-CN': '快速命令', 'en-US': 'Snippet' },
+  action: { 'zh-CN': '工作区操作', 'en-US': 'Action' },
 }
 
 function fuzzySubsequenceScore(text: string, query: string): number {

@@ -1,6 +1,7 @@
 import type { ITerminalOptions, ITheme } from '@xterm/xterm'
+import type { AppLocale } from '../../lib/i18n'
 import { normalizeHighlightRules } from './highlights'
-import { defaultShortcutBindings, normalizeShortcutBindings, type ShortcutBindings } from './shortcuts'
+import { defaultShortcutBindings, normalizeShortcut, normalizeShortcutBindings, RESERVED_SHELL_SHORTCUTS, type ShortcutBindings } from './shortcuts'
 
 export interface TerminalHighlightRule {
   id: string
@@ -60,6 +61,11 @@ export interface TerminalSettings {
   transferMaxConcurrency: number
   transferBandwidthLimitKbps: number
   externalEditorCommand: string
+  language: AppLocale
+  minimizeToTray: boolean
+  globalHotkeyEnabled: boolean
+  globalHotkey: string
+  quakeModeEnabled: boolean
   checkUpdatesOnStartup: boolean
   lastUpdateCheckAt?: string
   lastUpdateCheckResult?: string
@@ -95,6 +101,11 @@ export const defaultTerminalSettings: TerminalSettings = {
   transferMaxConcurrency: 3,
   transferBandwidthLimitKbps: 0,
   externalEditorCommand: '',
+  language: 'zh-CN',
+  minimizeToTray: false,
+  globalHotkeyEnabled: false,
+  globalHotkey: 'Ctrl+Alt+T',
+  quakeModeEnabled: false,
   checkUpdatesOnStartup: true,
 }
 
@@ -240,6 +251,11 @@ export function normalizeTerminalSettings(value: unknown): TerminalSettings {
     transferMaxConcurrency: Math.round(clampNumber(input.transferMaxConcurrency, 1, 8, defaultTerminalSettings.transferMaxConcurrency)),
     transferBandwidthLimitKbps: Math.round(clampNumber(input.transferBandwidthLimitKbps, 0, 1_000_000, defaultTerminalSettings.transferBandwidthLimitKbps)),
     externalEditorCommand: normalizeEditorCommand(input.externalEditorCommand),
+    language: input.language === 'en-US' ? 'en-US' : 'zh-CN',
+    minimizeToTray: typeof input.minimizeToTray === 'boolean' ? input.minimizeToTray : defaultTerminalSettings.minimizeToTray,
+    globalHotkeyEnabled: typeof input.globalHotkeyEnabled === 'boolean' ? input.globalHotkeyEnabled : defaultTerminalSettings.globalHotkeyEnabled,
+    globalHotkey: normalizeGlobalHotkey(input.globalHotkey),
+    quakeModeEnabled: typeof input.quakeModeEnabled === 'boolean' ? input.quakeModeEnabled : defaultTerminalSettings.quakeModeEnabled,
     checkUpdatesOnStartup: typeof input.checkUpdatesOnStartup === 'boolean'
       ? input.checkUpdatesOnStartup
       : defaultTerminalSettings.checkUpdatesOnStartup,
@@ -265,4 +281,12 @@ function normalizeEditorCommand(value: unknown): string {
   const trimmed = value.trim()
   if (!trimmed || trimmed.length > 512 || /[\r\n\0]/.test(trimmed)) return ''
   return trimmed
+}
+
+function normalizeGlobalHotkey(value: unknown): string {
+  const normalized = normalizeShortcut(value)
+  if (!normalized || RESERVED_SHELL_SHORTCUTS.has(normalized)) {
+    return defaultTerminalSettings.globalHotkey
+  }
+  return normalized
 }

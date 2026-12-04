@@ -106,6 +106,18 @@ pub struct ShortcutBindings {
     pub focus_next_pane: String,
     pub toggle_sftp: String,
     pub toggle_operations: String,
+    #[serde(default = "default_toggle_zoom_pane")]
+    pub toggle_zoom_pane: String,
+    #[serde(default = "default_toggle_fullscreen")]
+    pub toggle_fullscreen: String,
+}
+
+fn default_toggle_zoom_pane() -> String {
+    "Ctrl+Shift+Z".to_owned()
+}
+
+fn default_toggle_fullscreen() -> String {
+    "Ctrl+Alt+F".to_owned()
 }
 
 impl Default for ShortcutBindings {
@@ -120,6 +132,8 @@ impl Default for ShortcutBindings {
             focus_next_pane: "Ctrl+Alt+ArrowRight".to_owned(),
             toggle_sftp: "Ctrl+Shift+F".to_owned(),
             toggle_operations: "Ctrl+Shift+O".to_owned(),
+            toggle_zoom_pane: default_toggle_zoom_pane(),
+            toggle_fullscreen: default_toggle_fullscreen(),
         }
     }
 }
@@ -136,6 +150,8 @@ impl ShortcutBindings {
             ("focusNextPane", &self.focus_next_pane),
             ("toggleSftp", &self.toggle_sftp),
             ("toggleOperations", &self.toggle_operations),
+            ("toggleZoomPane", &self.toggle_zoom_pane),
+            ("toggleFullscreen", &self.toggle_fullscreen),
         ];
         let mut seen = std::collections::HashMap::new();
         for (action, raw) in entries {
@@ -197,9 +213,27 @@ pub struct AppSettings {
     pub transfer_max_concurrency: u8,
     pub transfer_bandwidth_limit_kbps: u64,
     pub external_editor_command: String,
+    #[serde(default = "default_language")]
+    pub language: String,
+    #[serde(default)]
+    pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub global_hotkey_enabled: bool,
+    #[serde(default = "default_global_hotkey")]
+    pub global_hotkey: String,
+    #[serde(default)]
+    pub quake_mode_enabled: bool,
     pub check_updates_on_startup: bool,
     pub last_update_check_at: Option<String>,
     pub last_update_check_result: Option<String>,
+}
+
+fn default_language() -> String {
+    "zh-CN".to_owned()
+}
+
+fn default_global_hotkey() -> String {
+    "Ctrl+Alt+T".to_owned()
 }
 
 impl Default for AppSettings {
@@ -234,6 +268,11 @@ impl Default for AppSettings {
             transfer_max_concurrency: 3,
             transfer_bandwidth_limit_kbps: 0,
             external_editor_command: String::new(),
+            language: default_language(),
+            minimize_to_tray: false,
+            global_hotkey_enabled: false,
+            global_hotkey: default_global_hotkey(),
+            quake_mode_enabled: false,
             check_updates_on_startup: true,
             last_update_check_at: None,
             last_update_check_result: None,
@@ -245,6 +284,27 @@ impl AppSettings {
     fn validate(&self) -> Result<(), AppError> {
         if self.schema_version != 3 {
             return Err(AppError::validation("设置文件版本不受支持"));
+        }
+        if !matches!(self.language.as_str(), "zh-CN" | "en-US") {
+            return Err(AppError::validation(
+                "界面语言设置无效，仅支持 zh-CN 或 en-US",
+            ));
+        }
+        if self.global_hotkey_enabled || !self.global_hotkey.trim().is_empty() {
+            let canonical = canonicalize_shortcut(&self.global_hotkey).ok_or_else(|| {
+                AppError::shortcut(
+                    "SHORTCUT-INVALID",
+                    "全局呼出热键格式无效，需包含 Ctrl 或 Alt 修饰键及主键位",
+                    "invalid globalHotkey",
+                )
+            })?;
+            if is_reserved_shell_shortcut(&canonical) {
+                return Err(AppError::shortcut(
+                    "SHORTCUT-RESERVED-KEY",
+                    format!("全局热键 {canonical} 为终端常用控制键，请改用其他组合"),
+                    format!("reserved globalHotkey {canonical}"),
+                ));
+            }
         }
         if self.font_family.trim().is_empty() || self.font_family.chars().count() > 256 {
             return Err(AppError::validation("字体族长度必须为 1～256 个字符"));
@@ -739,5 +799,42 @@ mod tests {
         assert!(settings.validate().is_err());
         settings.long_task_threshold_seconds = 30;
         assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn validates_language_desktop_integration_and_stage18_shortcuts() {
+        let mut settings = AppSettings::default();
+        assert_eq!(settings.language, "zh-CN");
+        assert!(!settings.minimize_to_tray);
+        assert!(!settings.global_hotkey_enabled);
+        assert_eq!(settings.global_hotkey, "Ctrl+Alt+T");
+        assert!(!settings.quake_mode_enabled);
+        assert_eq!(settings.shortcuts.toggle_zoom_pane, "Ctrl+Shift+Z");
+        assert_eq!(settings.shortcuts.toggle_fullscreen, "Ctrl+Alt+F");
+        assert!(settings.validate().is_ok());
+
+        settings.language = "en-US".to_owned();
+        settings.minimize_to_tray = true;
+        settings.global_hotkey_enabled = true;
+        settings.global_hotkey = "Ctrl+Alt+Space".to_owned();
+        settings.quake_mode_enabled = true;
+        assert!(settings.validate().is_ok());
+
+        settings.language = "fr-FR".to_owned();
+        assert!(settings.validate().is_err());
+        settings.language = "zh-CN".to_owned();
+
+        settings.global_hotkey = "Ctrl+W".to_owned();
+        assert_eq!(
+            settings.validate().unwrap_err().code,
+            "SHORTCUT-RESERVED-KEY"
+        );
+
+        settings.global_hotkey = "T".to_owned();
+        assert_eq!(settings.validate().unwrap_err().code, "SHORTCUT-INVALID");
+        settings.global_hotkey = "Ctrl+Alt+T".to_owned();
+
+        settings.shortcuts.toggle_zoom_pane = "Ctrl+K".to_owned();
+        assert_eq!(settings.validate().unwrap_err().code, "SHORTCUT-CONFLICT");
     }
 }

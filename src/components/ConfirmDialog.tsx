@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { t } from '../lib/i18n'
 import {
   DialogContext,
   type AlertOptions,
@@ -152,10 +153,10 @@ export function DialogProvider({ children }: { children: ReactNode }) {
               />
               <div className="confirm-dialog-actions">
                 <button ref={cancelButtonRef} type="button" className="secondary-button" onClick={dismiss}>
-                  {active.options.cancelLabel ?? '取消'}
+                  {active.options.cancelLabel ?? t('cancel')}
                 </button>
                 <button ref={confirmButtonRef} type="submit" className="primary-button" disabled={!promptValue.trim()}>
-                  {active.options.confirmLabel ?? '确认'}
+                  {active.options.confirmLabel ?? t('confirm')}
                 </button>
               </div>
             </form>
@@ -173,7 +174,7 @@ export function DialogProvider({ children }: { children: ReactNode }) {
               {active.options.codePreview && <pre className="confirm-dialog-preview">{active.options.codePreview}</pre>}
               <div className="confirm-dialog-actions">
                 <button ref={cancelButtonRef} type="button" className="secondary-button" onClick={() => finishConfirm(false)}>
-                  {active.options.cancelLabel ?? '取消'}
+                  {active.options.cancelLabel ?? t('cancel')}
                 </button>
                 {active.options.extraActionLabel && (
                   <button type="button" className="secondary-button" onClick={() => finishConfirm('extra')}>
@@ -186,7 +187,7 @@ export function DialogProvider({ children }: { children: ReactNode }) {
                   className={active.options.danger ? 'danger-button' : 'primary-button'}
                   onClick={() => finishConfirm(true)}
                 >
-                  {active.options.confirmLabel ?? '确认'}
+                  {active.options.confirmLabel ?? t('confirm')}
                 </button>
               </div>
             </div>
@@ -203,7 +204,7 @@ export function DialogProvider({ children }: { children: ReactNode }) {
               <p id={descId}>{active.options.message}</p>
               <div className="confirm-dialog-actions">
                 <button ref={confirmButtonRef} type="button" className="primary-button" onClick={finishAlert}>
-                  {active.options.confirmLabel ?? '知道了'}
+                  {active.options.confirmLabel ?? t('acknowledge')}
                 </button>
               </div>
             </div>

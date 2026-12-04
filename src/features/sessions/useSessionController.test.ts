@@ -100,4 +100,25 @@ describe('session reconnect state', () => {
     })
     expect(restarted.sessions[0]).toMatchObject({ backend: 'localPty', status: 'connected', reconnectGeneration: 1, reconnecting: false })
   })
+
+  it('tracks serial sessions and supports adopting/releasing detached sessions without closing', () => {
+    const serialSession: ManagedSession = {
+      id: 'serial-1',
+      title: 'COM3 (115200)',
+      status: 'connected',
+      startedAt: '2026-12-04T00:00:00.000Z',
+      backend: 'serial',
+      reconnectSource: {
+        kind: 'serial',
+        request: { portName: 'COM3', baudRate: 115200, dataBits: 'eight', stopBits: 'one', parity: 'none', flowControl: 'none' },
+      },
+      reconnectGeneration: 0,
+      reconnecting: false,
+    }
+    const adopted = sessionReducer(initialSessionControllerState, { type: 'adopted', sessions: [serialSession] })
+    expect(adopted.sessions).toHaveLength(1)
+    expect(adopted.sessions[0].backend).toBe('serial')
+    const released = sessionReducer(adopted, { type: 'released', sessionId: 'serial-1' })
+    expect(released.sessions).toHaveLength(0)
+  })
 })

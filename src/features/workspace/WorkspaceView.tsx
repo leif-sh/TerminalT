@@ -18,10 +18,12 @@ import type { ManagedSession } from '../sessions/useSessionController'
 import { SftpPanel } from '../sftp/SftpPanel'
 import { TerminalView } from '../terminal/TerminalView'
 import { OperationsPanel } from '../operations/OperationsPanel'
+import { t, useI18n } from '../../lib/i18n'
 import {
   connectedPaneIdsForTab,
   newlyAttachedSftpPanes,
   reconcileSyncBroadcast,
+  reconcileZoomedPane,
   type SyncBroadcastState,
 } from './viewState'
 
@@ -51,12 +53,15 @@ interface WorkspaceViewProps {
   warning?: string
   onNewConnection: () => void
   onStartLocalSession: (profileId?: string, title?: string) => void
+  onOpenSerialModal?: () => void
+  onOpenContainerModal?: () => void
   onActivateTab: (tabId: string) => void
   onActivatePane: (tabId: string, paneId: string) => void
   onSplit: (direction: 'horizontal' | 'vertical') => void
   onClosePane: (tabId: string, paneId: string) => void
   onCloseTab: (tabId: string) => void
   onResizeSplit: (tabId: string, splitId: string, ratio: number) => void
+  onSwapPanes?: (tabId: string, paneIdA: string, paneIdB: string) => void
   onReorderTab: (fromId: string, toId: string) => void
   onRestorePane: (tabId: string, paneId: string, reference: RestorableSessionRef) => void
   onDuplicateConnection: (reference: RestorableSessionRef) => void
@@ -69,17 +74,28 @@ interface WorkspaceViewProps {
   onToggleOperations: () => void
   onCloseOperations: () => void
   sftpToggleSignal?: number
+  zoomToggleSignal?: number
+  fullscreen?: boolean
+  onToggleFullscreen?: () => void
+  isDetachedWindow?: boolean
+  onDetachTab?: (tabId: string) => void
+  onMergeToMain?: () => void
   onOpenCastPlayer?: (path?: string) => void
   onQuickCommandsChanged?: (snapshot: QuickCommandSnapshot) => void
 }
 
 export function WorkspaceView(props: WorkspaceViewProps) {
+  const { locale, t } = useI18n()
   const [sftpPanes, setSftpPanes] = useState<Set<string>>(() => new Set())
   const [remoteCwdBySession, setRemoteCwdBySession] = useState<Record<string, string>>({})
   const [boundaryNotice, setBoundaryNotice] = useState<string>()
   const seenSessionsByPane = useRef<Record<string, string>>({})
   const [draggedTabId, setDraggedTabId] = useState<string>()
+  const [draggedPaneId, setDraggedPaneId] = useState<string>()
+  const [dropTargetPaneId, setDropTargetPaneId] = useState<string>()
+  const [zoomedPaneByTab, setZoomedPaneByTab] = useState<Record<string, string>>({})
   const lastSftpSignal = useRef(props.sftpToggleSignal ?? 0)
+  const lastZoomSignal = useRef(props.zoomToggleSignal ?? 0)
 
   const [syncBroadcast, setSyncBroadcast] = useState<SyncBroadcastState | undefined>(undefined)
   const [sessionLogs, setSessionLogs] = useState<SessionLogStatus[]>([])
@@ -92,6 +108,10 @@ export function WorkspaceView(props: WorkspaceViewProps) {
   const activeSessionId = activeTab ? props.sessionsByPane[activeTab.activePaneId] : undefined
   const activeSession = props.sessions.find((session) => session.id === activeSessionId)
   const activeIsLocal = activeSession?.backend === 'localPty'
+  const activeIsSerial = activeSession?.backend === 'serial'
+  const activeIsNonSsh = activeIsLocal || activeIsSerial
+  const activeTabPaneCount = activeTab ? leafNodes(activeTab.root).length : 0
+  const zoomedPaneId = activeTab ? zoomedPaneByTab[activeTab.id] : undefined
   const activeLeaf = activeTab ? leafNodes(activeTab.root).find((leaf) => leaf.id === activeTab.activePaneId) : undefined
   const activeProfile = activeLeaf?.sessionRef?.connectionId
     ? props.assets?.connections.find((candidate) => candidate.id === activeLeaf.sessionRef?.connectionId)
@@ -145,6 +165,23 @@ export function WorkspaceView(props: WorkspaceViewProps) {
   }, [activeTab, props.sessions, props.sessionsByPane])
 
   useEffect(() => {
+    setZoomedPaneByTab((current) => reconcileZoomedPane(current, activeTab))
+  }, [activeTab])
+
+  useEffect(() => {
+    const signal = props.zoomToggleSignal ?? 0
+    if (signal === lastZoomSignal.current) return
+    lastZoomSignal.current = signal
+    if (!activeTab || leafNodes(activeTab.root).length < 2) return
+    setZoomedPaneByTab((current) => {
+      const next = { ...current }
+      if (next[activeTab.id] === activeTab.activePaneId) delete next[activeTab.id]
+      else next[activeTab.id] = activeTab.activePaneId
+      return next
+    })
+  }, [activeTab, props.zoomToggleSignal])
+
+  useEffect(() => {
     if (!syncBroadcast) return
     const onBlur = () => {
       setSyncBroadcast((current) => (current ? { ...current, blurReminder: true } : undefined))
@@ -168,8 +205,12 @@ export function WorkspaceView(props: WorkspaceViewProps) {
     if (signal === lastSftpSignal.current) return
     lastSftpSignal.current = signal
     if (!activeSessionId || !activeTab) return
+    if (activeIsSerial) {
+      setBoundaryNotice(locale === 'en-US' ? 'Serial sessions do not support SFTP (SERIAL-UNSUPPORTED)' : '串口会话不支持 SFTP 文件管理（SERIAL-UNSUPPORTED）')
+      return
+    }
     if (activeIsLocal) {
-      setBoundaryNotice('本地终端会话不支持 SFTP 文件管理（LOCAL-PTY-UNSUPPORTED）')
+      setBoundaryNotice(locale === 'en-US' ? 'Local sessions do not support SFTP (LOCAL-PTY-UNSUPPORTED)' : '本地终端会话不支持 SFTP 文件管理（LOCAL-PTY-UNSUPPORTED）')
       return
     }
     setSftpPanes((current) => {
@@ -177,7 +218,7 @@ export function WorkspaceView(props: WorkspaceViewProps) {
       if (next.has(activeTab.activePaneId)) next.delete(activeTab.activePaneId); else next.add(activeTab.activePaneId)
       return next
     })
-  }, [props.sftpToggleSignal, activeIsLocal, activeSessionId, activeTab])
+  }, [props.sftpToggleSignal, activeIsLocal, activeIsSerial, activeSessionId, activeTab, locale])
 
   const pushToast = useCallback((toast: Omit<WorkspaceToast, 'id'>) => {
     const id = crypto.randomUUID()
@@ -355,8 +396,12 @@ export function WorkspaceView(props: WorkspaceViewProps) {
 
   const toggleSftp = () => {
     if (!activeSessionId || !activeTab) return
+    if (activeIsSerial) {
+      setBoundaryNotice(locale === 'en-US' ? 'Serial sessions do not support SFTP (SERIAL-UNSUPPORTED)' : '串口会话不支持 SFTP 文件管理（SERIAL-UNSUPPORTED）')
+      return
+    }
     if (activeIsLocal) {
-      setBoundaryNotice('本地终端会话不支持 SFTP 文件管理（LOCAL-PTY-UNSUPPORTED）')
+      setBoundaryNotice(locale === 'en-US' ? 'Local sessions do not support SFTP (LOCAL-PTY-UNSUPPORTED)' : '本地终端会话不支持 SFTP 文件管理（LOCAL-PTY-UNSUPPORTED）')
       return
     }
     setSftpPanes((current) => {
@@ -366,18 +411,33 @@ export function WorkspaceView(props: WorkspaceViewProps) {
     })
   }
 
+  const toggleZoomPane = (paneId?: string) => {
+    if (!activeTab || activeTabPaneCount < 2) return
+    const targetId = paneId ?? activeTab.activePaneId
+    setZoomedPaneByTab((current) => {
+      const next = { ...current }
+      if (next[activeTab.id] === targetId) delete next[activeTab.id]
+      else next[activeTab.id] = targetId
+      return next
+    })
+  }
+
   const defaultLocal = resolveDefaultLocalTarget(props.detectedLocalShells, props.localProfiles)
   const activeLogs = activeSessionId ? logsBySession.get(activeSessionId) : undefined
 
   return (
-    <section className="workspace" aria-label="终端工作区">
+    <section className={`workspace${props.fullscreen ? ' fullscreen-focus' : ''}`} aria-label={t('workspaceTitle')}>
       <header className="workspace-toolbar">
         <div className="workspace-heading">
-          <button className="workspace-menu-button" type="button" aria-label="打开应用菜单" title="打开应用菜单" onClick={props.onOpenNavigation}><Icon name="menu" /></button>
+          {!props.isDetachedWindow && (
+            <button className="workspace-menu-button" type="button" aria-label={locale === 'en-US' ? 'Open Navigation' : '打开应用菜单'} title={locale === 'en-US' ? 'Open Navigation' : '打开应用菜单'} onClick={props.onOpenNavigation}><Icon name="menu" /></button>
+          )}
           <div>
             <span className="workspace-context">
-              {activeSession?.title ?? activeTab?.title ?? '终端工作区'}
+              {activeSession?.title ?? activeTab?.title ?? t('workspaceTitle')}
+              {props.isDetachedWindow && <span className="detached-badge">{t('detachedWindowBadge')}</span>}
               {activeIsLocal && <span className="backend-badge local">LOCAL</span>}
+              {activeIsSerial && <span className="backend-badge serial">SERIAL</span>}
               {activeProfile?.environmentTag && (
                 <span className={`env-badge env-${activeProfile.environmentTag}`}>
                   <i aria-hidden="true" />
@@ -391,92 +451,125 @@ export function WorkspaceView(props: WorkspaceViewProps) {
                 </span>
               )}
             </span>
-            <span className="workspace-state"><span className={`status-dot ${activeSession?.status === 'connected' ? 'online' : ''}`} />{activeSession ? statusLabel(activeSession) : activeLeaf?.sessionRef ? '等待恢复会话' : '等待会话'}</span>
+            <span className="workspace-state"><span className={`status-dot ${activeSession?.status === 'connected' ? 'online' : ''}`} />{activeSession ? statusLabel(activeSession, locale) : activeLeaf?.sessionRef ? t('waitingRestore') : t('waitingSession')}</span>
           </div>
         </div>
         <div className="workspace-actions">
-          <div className="layout-template" aria-label="布局模板">
-            <button type="button" onClick={() => props.onApplyTemplate(1)} title="单窗格">1</button>
-            <button type="button" onClick={() => props.onApplyTemplate(2)} title="双窗格">2</button>
-            <button type="button" onClick={() => props.onApplyTemplate(4)} title="四窗格">4</button>
+          <div className="layout-template" aria-label={locale === 'en-US' ? 'Layout Templates' : '布局模板'}>
+            <button type="button" onClick={() => props.onApplyTemplate(1)} title="1">1</button>
+            <button type="button" onClick={() => props.onApplyTemplate(2)} title="2">2</button>
+            <button type="button" onClick={() => props.onApplyTemplate(4)} title="4">4</button>
           </div>
-          <button className="toolbar-button" type="button" disabled={!activeTab} onClick={() => props.onSplit('horizontal')} title={`向右拆分 (${props.settings.shortcuts.splitHorizontal})`}><span className="split-glyph">▥</span>向右拆分</button>
-          <button className="toolbar-button" type="button" disabled={!activeTab} onClick={() => props.onSplit('vertical')} title={`向下拆分 (${props.settings.shortcuts.splitVertical})`}><span className="split-glyph">▤</span>向下拆分</button>
+          <button className="toolbar-button" type="button" disabled={!activeTab} onClick={() => props.onSplit('horizontal')} title={`${t('splitRight')} (${props.settings.shortcuts.splitHorizontal})`}><span className="split-glyph">▥</span>{t('splitRight')}</button>
+          <button className="toolbar-button" type="button" disabled={!activeTab} onClick={() => props.onSplit('vertical')} title={`${t('splitDown')} (${props.settings.shortcuts.splitVertical})`}><span className="split-glyph">▤</span>{t('splitDown')}</button>
+          <button
+            className={zoomedPaneId ? 'toolbar-button active' : 'toolbar-button'}
+            type="button"
+            disabled={activeTabPaneCount < 2}
+            onClick={() => toggleZoomPane()}
+            title={`${zoomedPaneId ? t('restorePane') : t('zoomPane')} (${props.settings.shortcuts.toggleZoomPane})`}
+          >
+            {zoomedPaneId ? t('restorePane') : t('zoomPane')}
+          </button>
           <button
             className={syncBroadcast ? 'toolbar-button active' : 'toolbar-button'}
             type="button"
             disabled={activeTabConnectedPaneIds.length < 2}
             onClick={toggleSyncBroadcast}
-            title="开启分屏同步键入广播（需当前标签至少 2 个已连接窗格）"
+            title={t('syncBroadcast')}
           >
-            同步广播
+            {t('syncBroadcast')}
           </button>
           <button
             className={activeLogs?.plain ? 'toolbar-button active' : 'toolbar-button'}
             type="button"
             disabled={!activeSessionId}
             onClick={() => void toggleSessionLogging('plain-text')}
-            title={activeLogs?.plain ? '停止纯文本输出日志' : '记录当前会话输出日志'}
+            title={activeLogs?.plain ? t('stopSessionLog') : t('sessionLog')}
           >
-            {activeLogs?.plain ? '停止日志' : '日志'}
+            {activeLogs?.plain ? t('stopSessionLog') : t('sessionLog')}
           </button>
           <button
             className={activeLogs?.cast ? 'toolbar-button active' : 'toolbar-button'}
             type="button"
             disabled={!activeSessionId}
             onClick={() => void toggleSessionLogging('asciinema-cast')}
-            title={activeLogs?.cast ? '停止 .cast 录制' : '录制 asciinema v2 (.cast)'}
+            title={activeLogs?.cast ? t('stopRecordCast') : t('recordCast')}
           >
-            {activeLogs?.cast ? '停止录制' : '录制'}
+            {activeLogs?.cast ? t('stopRecordCast') : t('recordCast')}
           </button>
           <button
             className="toolbar-button"
             type="button"
             disabled={!activeSessionId}
             onClick={() => void exportActiveScrollback()}
-            title="导出当前终端全部回滚缓冲"
+            title={t('exportScrollback')}
           >
-            导出缓冲
+            {t('exportScrollback')}
           </button>
           {props.onOpenCastPlayer && (
             <button
               className="toolbar-button"
               type="button"
               onClick={() => props.onOpenCastPlayer?.()}
-              title="打开 .cast 录制回放器"
+              title={t('playbackCast')}
             >
-              回放
+              {t('playbackCast')}
             </button>
           )}
-          <button className={activeTab && !activeIsLocal && sftpPanes.has(activeTab.activePaneId) ? 'toolbar-button active' : 'toolbar-button'} type="button" disabled={!activeSessionId || activeIsLocal} onClick={toggleSftp} title={activeIsLocal ? '本地终端会话不支持 SFTP 文件管理' : `切换文件面板 (${props.settings.shortcuts.toggleSftp})`}><Icon name="folder" />文件</button>
-          <button className={props.operationsOpen ? 'toolbar-button active' : 'toolbar-button'} type="button" onClick={props.onToggleOperations} title={`切换运维面板 (${props.settings.shortcuts.toggleOperations})`}><Icon name="server" />运维</button>
-          <button className="toolbar-button" type="button" onClick={() => props.onStartLocalSession()} title={defaultLocal ? `新建本地终端 (${defaultLocal.name})` : '新建本地终端'}><Icon name="terminal" />本地终端</button>
-          <button className="primary-button" type="button" onClick={props.onNewConnection}><Icon name="plus" />新建连接</button>
+          <button className={activeTab && !activeIsNonSsh && sftpPanes.has(activeTab.activePaneId) ? 'toolbar-button active' : 'toolbar-button'} type="button" disabled={!activeSessionId || activeIsNonSsh} onClick={toggleSftp} title={activeIsNonSsh ? (activeIsSerial ? 'SERIAL-UNSUPPORTED' : 'LOCAL-PTY-UNSUPPORTED') : `${t('filesPanel')} (${props.settings.shortcuts.toggleSftp})`}><Icon name="folder" />{t('filesPanel')}</button>
+          <button className={props.operationsOpen ? 'toolbar-button active' : 'toolbar-button'} type="button" onClick={props.onToggleOperations} title={`${t('operationsPanel')} (${props.settings.shortcuts.toggleOperations})`}><Icon name="server" />{t('operationsPanel')}</button>
+          {props.onToggleFullscreen && (
+            <button className={props.fullscreen ? 'toolbar-button active' : 'toolbar-button'} type="button" onClick={props.onToggleFullscreen} title={`${props.fullscreen ? t('exitFullscreenMode') : t('fullscreenMode')} (${props.settings.shortcuts.toggleFullscreen} / F11)`}>
+              {props.fullscreen ? t('exitFullscreenMode') : t('fullscreenMode')}
+            </button>
+          )}
+          {props.isDetachedWindow && props.onMergeToMain ? (
+            <button className="primary-button" type="button" onClick={props.onMergeToMain}>{t('mergeToMain')}</button>
+          ) : (
+            <>
+              <button className="toolbar-button" type="button" onClick={() => props.onStartLocalSession()} title={defaultLocal ? `${t('localTerminal')} (${defaultLocal.name})` : t('localTerminal')}><Icon name="terminal" />{t('localTerminal')}</button>
+              {props.onOpenSerialModal && (
+                <button className="toolbar-button" type="button" onClick={props.onOpenSerialModal} title={t('openSerialConsole')}>{t('serialConsole')}</button>
+              )}
+              {props.onOpenContainerModal && (
+                <button className="toolbar-button" type="button" onClick={props.onOpenContainerModal} title={t('openContainerShell')}>{t('containerShell')}</button>
+              )}
+              <button className="primary-button" type="button" onClick={props.onNewConnection}><Icon name="plus" />{t('newConnection')}</button>
+            </>
+          )}
         </div>
       </header>
 
       <div className="workspace-tabbar">
-        <div className="session-tabs" role="tablist" aria-label="工作区标签">
+        <div className="session-tabs" role="tablist" aria-label={locale === 'en-US' ? 'Workspace Tabs' : '工作区标签'}>
           {props.tabs.map((tab) => {
             const leaves = leafNodes(tab.root)
             const sessionIds = leaves.map((leaf) => props.sessionsByPane[leaf.id]).filter(Boolean)
             const online = sessionIds.some((id) => props.sessions.find((session) => session.id === id)?.status === 'connected')
             const hasLocal = sessionIds.some((id) => props.sessions.find((session) => session.id === id)?.backend === 'localPty')
               || leaves.some((leaf) => leaf.sessionRef?.backendType === 'localPty')
+            const hasSerial = sessionIds.some((id) => props.sessions.find((session) => session.id === id)?.backend === 'serial')
+              || leaves.some((leaf) => leaf.sessionRef?.backendType === 'serial')
             const tabEnv = leaves
               .map((leaf) => props.assets?.connections.find((candidate) => candidate.id === leaf.sessionRef?.connectionId)?.environmentTag)
               .find(Boolean)
             const hasAlert = unreadAlertTabs.has(tab.id)
             return (
-              <div key={tab.id} draggable className={`${tab.id === activeTab?.id ? 'session-tab active' : 'session-tab'}${tabEnv ? ` env-border-${tabEnv}` : ''}`} role="tab" aria-selected={tab.id === activeTab?.id}
+              <div key={tab.id} draggable={!props.isDetachedWindow} className={`${tab.id === activeTab?.id ? 'session-tab active' : 'session-tab'}${tabEnv ? ` env-border-${tabEnv}` : ''}`} role="tab" aria-selected={tab.id === activeTab?.id}
                 onDragStart={() => setDraggedTabId(tab.id)} onDragOver={(event) => event.preventDefault()} onDrop={() => { if (draggedTabId) props.onReorderTab(draggedTabId, tab.id); setDraggedTabId(undefined) }}>
-                <button className="tab-activate" type="button" onClick={() => props.onActivateTab(tab.id)}><span className={`status-dot ${online ? 'online' : ''}`} /><span>{tab.title}</span>{hasLocal && <span className="backend-badge local">LOCAL</span>}{tabEnv && <span className={`env-badge env-${tabEnv}`}><i aria-hidden="true" />{ENVIRONMENT_TAG_META[tabEnv].shortLabel}</span>}{hasAlert && <span className="tab-alert-dot" title="有新提醒" />}{leaves.length > 1 && <small>{leaves.length}</small>}</button>
-                <button className="tab-close" type="button" aria-label="关闭标签" onClick={(event) => { event.stopPropagation(); props.onCloseTab(tab.id) }}><Icon name="close" /></button>
+                <button className="tab-activate" type="button" onClick={() => props.onActivateTab(tab.id)}><span className={`status-dot ${online ? 'online' : ''}`} /><span>{tab.title}</span>{hasLocal && <span className="backend-badge local">LOCAL</span>}{hasSerial && <span className="backend-badge serial">SERIAL</span>}{tabEnv && <span className={`env-badge env-${tabEnv}`}><i aria-hidden="true" />{ENVIRONMENT_TAG_META[tabEnv].shortLabel}</span>}{hasAlert && <span className="tab-alert-dot" title="有新提醒" />}{leaves.length > 1 && <small>{leaves.length}</small>}</button>
+                {!props.isDetachedWindow && props.onDetachTab && (
+                  <button className="tab-detach" type="button" title={t('detachTab')} aria-label={t('detachTab')} onClick={(event) => { event.stopPropagation(); props.onDetachTab?.(tab.id) }}>↗</button>
+                )}
+                <button className="tab-close" type="button" aria-label={t('close')} onClick={(event) => { event.stopPropagation(); props.onCloseTab(tab.id) }}><Icon name="close" /></button>
               </div>
             )
           })}
         </div>
-        <button className="recently-closed" type="button" disabled={props.recentlyClosedCount === 0} onClick={props.onRestoreRecentlyClosed} title="恢复最近关闭的工作区">↶ 最近关闭{props.recentlyClosedCount > 0 ? ` ${props.recentlyClosedCount}` : ''}</button>
+        {!props.isDetachedWindow && (
+          <button className="recently-closed" type="button" disabled={props.recentlyClosedCount === 0} onClick={props.onRestoreRecentlyClosed} title={t('recentlyClosed')}>↶ {t('recentlyClosed')}{props.recentlyClosedCount > 0 ? ` ${props.recentlyClosedCount}` : ''}</button>
+        )}
       </div>
 
       {syncBroadcast && activeTab && syncBroadcast.tabId === activeTab.id && (
@@ -509,7 +602,7 @@ export function WorkspaceView(props: WorkspaceViewProps) {
         {props.tabs.flatMap((tab) => leafNodes(tab.root).map((leaf) => {
           const sessionId = props.sessionsByPane[leaf.id]
           const session = props.sessions.find((candidate) => candidate.id === sessionId)
-          if (!session || session.backend === 'localPty') return null
+          if (!session || session.backend === 'localPty' || session.backend === 'serial') return null
           const visible = tab.id === activeTab?.id && leaf.id === tab.activePaneId && sftpPanes.has(leaf.id)
           return <SftpPanel
             key={`${leaf.id}:${session.id}`}
@@ -523,11 +616,34 @@ export function WorkspaceView(props: WorkspaceViewProps) {
             terminalCwd={remoteCwdBySession[session.id]}
           />
         }))}
-        {!activeTab ? <EmptyWorkspace detectedLocalShells={props.detectedLocalShells} onNewConnection={props.onNewConnection} onStartLocalSession={props.onStartLocalSession} /> : props.tabs.map((tab) => (
+        {!activeTab ? (
+          <EmptyWorkspace
+            detectedLocalShells={props.detectedLocalShells}
+            onNewConnection={props.onNewConnection}
+            onStartLocalSession={props.onStartLocalSession}
+            onOpenSerialModal={props.onOpenSerialModal}
+            onOpenContainerModal={props.onOpenContainerModal}
+          />
+        ) : props.tabs.map((tab) => (
           <div className="workspace-tab-surface" hidden={tab.id !== activeTab.id} key={tab.id}>
             <PaneTree
               node={tab.root} tab={tab} {...props}
               activePaneId={tab.activePaneId}
+              zoomedPaneId={zoomedPaneByTab[tab.id]}
+              totalPaneCount={leafNodes(tab.root).length}
+              draggedPaneId={draggedPaneId}
+              dropTargetPaneId={dropTargetPaneId}
+              onDragPaneStart={setDraggedPaneId}
+              onDragPaneOver={setDropTargetPaneId}
+              onDragPaneEnd={() => { setDraggedPaneId(undefined); setDropTargetPaneId(undefined) }}
+              onDropPane={(targetPaneId) => {
+                if (draggedPaneId && draggedPaneId !== targetPaneId) {
+                  props.onSwapPanes?.(tab.id, draggedPaneId, targetPaneId)
+                }
+                setDraggedPaneId(undefined)
+                setDropTargetPaneId(undefined)
+              }}
+              onToggleZoomPane={toggleZoomPane}
               syncBroadcast={syncBroadcast}
               logsBySession={logsBySession}
               onToggleBroadcastPane={togglePaneInBroadcast}
@@ -580,7 +696,7 @@ export function WorkspaceView(props: WorkspaceViewProps) {
           </div>
         )}
       </div>
-      <footer className="workspace-footer"><span><Icon name="shield" />布局仅保存连接与本地配置引用，不保存终端内容或秘密</span><span>{activeTab ? `${leafNodes(activeTab.root).length}/10 窗格` : 'IPC v1'}</span></footer>
+      <footer className="workspace-footer"><span><Icon name="shield" />{t('layoutSecurityFootnote')}</span><span>{activeTab ? `${leafNodes(activeTab.root).length}/10 panes` : 'IPC v1'}</span></footer>
       {props.operationsOpen && (
         <OperationsPanel
           sessions={props.sessions}
@@ -599,6 +715,15 @@ interface PaneTreeProps extends WorkspaceViewProps {
   node: PaneNode
   tab: WorkspaceTab
   activePaneId: string
+  zoomedPaneId?: string
+  totalPaneCount: number
+  draggedPaneId?: string
+  dropTargetPaneId?: string
+  onDragPaneStart: (paneId: string) => void
+  onDragPaneOver: (paneId: string) => void
+  onDragPaneEnd: () => void
+  onDropPane: (targetPaneId: string) => void
+  onToggleZoomPane: (paneId?: string) => void
   syncBroadcast?: SyncBroadcastState
   logsBySession: Map<string, { plain?: SessionLogStatus; cast?: SessionLogStatus }>
   onToggleBroadcastPane: (paneId: string) => void
@@ -612,6 +737,7 @@ interface PaneTreeProps extends WorkspaceViewProps {
 
 function PaneTree(props: PaneTreeProps) {
   const { node } = props
+  const { t } = useI18n()
   if (node.type === 'leaf') {
     const sessionId = props.sessionsByPane[node.id]
     const session = props.sessions.find((candidate) => candidate.id === sessionId)
@@ -623,6 +749,7 @@ function PaneTree(props: PaneTreeProps) {
       ? props.detectedLocalShells.find((candidate) => candidate.id === node.sessionRef?.localProfileId)
       : undefined
     const isLocal = session?.backend === 'localPty' || node.sessionRef?.backendType === 'localPty'
+    const isSerial = session?.backend === 'serial' || node.sessionRef?.backendType === 'serial'
     const active = node.id === props.activePaneId && props.tab.id === props.activeTabId
     const broadcastInTab = props.syncBroadcast?.tabId === props.tab.id
     const paneInBroadcast = Boolean(broadcastInTab && props.syncBroadcast?.paneIds.includes(node.id))
@@ -634,14 +761,40 @@ function PaneTree(props: PaneTreeProps) {
         : paneLogs?.plain
           ? 'LOG'
           : undefined
+    const isZoomed = props.zoomedPaneId === node.id
+    const isDropTarget = props.dropTargetPaneId === node.id && props.draggedPaneId !== node.id
 
     return (
-      <section className={`${active ? 'workspace-pane active' : 'workspace-pane'}${profile?.environmentTag ? ` env-border-${profile.environmentTag}` : ''}${paneInBroadcast ? ' sync-broadcast-pane' : ''}`} onPointerDown={() => props.onActivatePane(props.tab.id, node.id)} aria-label={`终端窗格 ${node.id}`}>
-        <header className="pane-header">
+      <section
+        className={`${active ? 'workspace-pane active' : 'workspace-pane'}${profile?.environmentTag ? ` env-border-${profile.environmentTag}` : ''}${paneInBroadcast ? ' sync-broadcast-pane' : ''}${isZoomed ? ' pane-zoomed' : ''}${isDropTarget ? ' pane-drop-target' : ''}`}
+        onPointerDown={() => props.onActivatePane(props.tab.id, node.id)}
+        onDragOver={(event) => {
+          if (!props.draggedPaneId || props.draggedPaneId === node.id) return
+          event.preventDefault()
+          props.onDragPaneOver(node.id)
+        }}
+        onDrop={(event) => {
+          if (!props.draggedPaneId) return
+          event.preventDefault()
+          props.onDropPane(node.id)
+        }}
+        aria-label={`终端窗格 ${node.id}`}
+      >
+        <header
+          className="pane-header"
+          draggable={props.totalPaneCount > 1}
+          title={props.totalPaneCount > 1 ? t('paneDragHint') : undefined}
+          onDragStart={(event) => {
+            event.dataTransfer.effectAllowed = 'move'
+            props.onDragPaneStart(node.id)
+          }}
+          onDragEnd={() => props.onDragPaneEnd()}
+        >
           <span>
             <span className={`status-dot ${session?.status === 'connected' ? 'online' : ''}`} />
             {session?.title ?? node.sessionRef?.title ?? profile?.name ?? localProfile?.name ?? detectedLocal?.name ?? '空窗格'}
             {isLocal && <span className="backend-badge local">LOCAL</span>}
+            {isSerial && <span className="backend-badge serial">SERIAL</span>}
             {profile?.environmentTag && <span className={`env-badge env-${profile.environmentTag}`}><i aria-hidden="true" />{ENVIRONMENT_TAG_META[profile.environmentTag].shortLabel}</span>}
           </span>
           <div>
@@ -654,6 +807,16 @@ function PaneTree(props: PaneTreeProps) {
                 />
                 同步
               </label>
+            )}
+            {props.totalPaneCount > 1 && (
+              <button
+                type="button"
+                className={isZoomed ? 'active' : undefined}
+                title={`${isZoomed ? t('restorePane') : t('zoomPane')} (${props.settings.shortcuts.toggleZoomPane})`}
+                onClick={(event) => { event.stopPropagation(); props.onToggleZoomPane(node.id) }}
+              >
+                {isZoomed ? '▣' : '⛶'}
+              </button>
             )}
             {node.sessionRef && <button type="button" title={isLocal ? '使用同一本地终端新建标签' : '使用同一连接新建标签'} onClick={() => props.onDuplicateConnection(node.sessionRef!)}>＋标签</button>}
             <button type="button" title={`关闭窗格 (${props.settings.shortcuts.closePane})`} onClick={() => props.onClosePane(props.tab.id, node.id)}><Icon name="close" /></button>
@@ -717,11 +880,27 @@ function PaneTree(props: PaneTreeProps) {
     )
   }
 
+  const zoomId = props.zoomedPaneId
+  const leftHasZoom = Boolean(zoomId && leafNodes(node.children[0]).some((leaf) => leaf.id === zoomId))
+  const rightHasZoom = Boolean(zoomId && leafNodes(node.children[1]).some((leaf) => leaf.id === zoomId))
+
   return (
     <div className={`pane-split ${node.direction}`}>
-      <div className="split-child" style={{ flexBasis: `${node.ratio * 100}%` }}><PaneTree {...props} node={node.children[0]} /></div>
-      <button className="pane-divider" type="button" aria-label="调整窗格大小" onPointerDown={(event) => beginResize(event, node.direction, (ratio) => props.onResizeSplit(props.tab.id, node.id, ratio))} />
-      <div className="split-child" style={{ flexBasis: `${(1 - node.ratio) * 100}%` }}><PaneTree {...props} node={node.children[1]} /></div>
+      <div
+        className={`split-child${zoomId && !leftHasZoom ? ' pane-zoomed-hidden' : ''}${leftHasZoom ? ' pane-zoomed-branch' : ''}`}
+        style={leftHasZoom ? { flexBasis: '100%' } : { flexBasis: `${node.ratio * 100}%` }}
+      >
+        <PaneTree {...props} node={node.children[0]} />
+      </div>
+      {!zoomId && (
+        <button className="pane-divider" type="button" aria-label="调整窗格大小" onPointerDown={(event) => beginResize(event, node.direction, (ratio) => props.onResizeSplit(props.tab.id, node.id, ratio))} />
+      )}
+      <div
+        className={`split-child${zoomId && !rightHasZoom ? ' pane-zoomed-hidden' : ''}${rightHasZoom ? ' pane-zoomed-branch' : ''}`}
+        style={rightHasZoom ? { flexBasis: '100%' } : { flexBasis: `${(1 - node.ratio) * 100}%` }}
+      >
+        <PaneTree {...props} node={node.children[1]} />
+      </div>
     </div>
   )
 }
@@ -742,19 +921,30 @@ function EmptyWorkspace({
   detectedLocalShells,
   onNewConnection,
   onStartLocalSession,
+  onOpenSerialModal,
+  onOpenContainerModal,
 }: {
   detectedLocalShells: DetectedLocalShell[]
   onNewConnection: () => void
   onStartLocalSession: (profileId?: string, title?: string) => void
+  onOpenSerialModal?: () => void
+  onOpenContainerModal?: () => void
 }) {
+  const { t } = useI18n()
   return <div className="empty-workspace">
     <div className="terminal-orbit" aria-hidden="true"><span className="orbit orbit-one" /><span className="orbit orbit-two" /><span className="terminal-core"><Icon name="terminal" /></span></div>
     <span className="eyebrow">UNIFIED CONSOLE</span>
-    <h2>建立本地与远程统一终端工作区</h2>
-    <p>可直接打开本机 PowerShell / CMD / Git Bash / WSL，也可连接远程服务器并与本地 Shell 混排分屏。</p>
+    <h2>{t('emptyWorkspaceTitle')}</h2>
+    <p>{t('emptyWorkspaceDesc')}</p>
     <div className="empty-workspace-actions">
-      <button className="primary-button large" type="button" onClick={() => onStartLocalSession()}><Icon name="terminal" />打开本地终端</button>
-      <button className="secondary-button large" type="button" onClick={onNewConnection}><Icon name="connection" />新建 SSH 连接</button>
+      <button className="primary-button large" type="button" onClick={() => onStartLocalSession()}><Icon name="terminal" />{t('openLocalTerminal')}</button>
+      <button className="secondary-button large" type="button" onClick={onNewConnection}><Icon name="connection" />{t('newSshConnection')}</button>
+      {onOpenSerialModal && (
+        <button className="secondary-button large" type="button" onClick={onOpenSerialModal}>{t('openSerialConsole')}</button>
+      )}
+      {onOpenContainerModal && (
+        <button className="secondary-button large" type="button" onClick={onOpenContainerModal}>{t('openContainerShell')}</button>
+      )}
     </div>
     {detectedLocalShells.length > 0 && (
       <div className="pane-shell-chips">
@@ -765,14 +955,26 @@ function EmptyWorkspace({
         ))}
       </div>
     )}
-    <span className="empty-footnote">恢复布局不会恢复运行中进程、终端缓冲或未发送输入。</span>
+    <span className="empty-footnote">{t('emptyWorkspaceFootnote')}</span>
   </div>
 }
 
-function statusLabel(session: ManagedSession): string {
-  if (session.reconnecting) return session.backend === 'localPty' ? '正在重启' : '正在重新连接'
-  if (session.status === 'connected') return session.backend === 'localPty' ? '本地终端就绪' : '终端就绪'
-  if (session.status === 'disconnected') return session.backend === 'localPty' ? '进程已退出' : '连接已断开'
-  if (session.status === 'failed') return '连接失败'
-  return '正在连接'
+function statusLabel(session: ManagedSession, locale: 'zh-CN' | 'en-US'): string {
+  if (session.reconnecting) {
+    return session.backend === 'localPty'
+      ? (locale === 'en-US' ? 'Restarting' : '正在重启')
+      : (locale === 'en-US' ? 'Reconnecting' : '正在重新连接')
+  }
+  if (session.status === 'connected') {
+    if (session.backend === 'localPty') return t('localTerminalReady', locale)
+    if (session.backend === 'serial') return t('serialReady', locale)
+    return t('terminalReady', locale)
+  }
+  if (session.status === 'disconnected') {
+    if (session.backend === 'localPty') return t('processExited', locale)
+    if (session.backend === 'serial') return t('disconnected', locale)
+    return t('connectionDisconnected', locale)
+  }
+  if (session.status === 'failed') return t('failed', locale)
+  return t('connecting', locale)
 }

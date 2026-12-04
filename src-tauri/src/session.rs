@@ -138,6 +138,9 @@ enum SessionBackend {
     LocalPty {
         commands: mpsc::Sender<LocalPtyCommand>,
     },
+    Serial {
+        commands: mpsc::Sender<crate::serial::SerialCommand>,
+    },
 }
 
 struct SessionEntry {
@@ -196,6 +199,21 @@ impl SessionRegistry {
         )
     }
 
+    pub fn insert_serial(
+        &self,
+        session_id: String,
+        commands: mpsc::Sender<crate::serial::SerialCommand>,
+        completion: oneshot::Receiver<()>,
+    ) -> Result<(), AppError> {
+        self.insert(
+            session_id,
+            SessionEntry {
+                backend: SessionBackend::Serial { commands },
+                completion,
+            },
+        )
+    }
+
     fn insert(&self, session_id: String, entry: SessionEntry) -> Result<(), AppError> {
         let mut sessions = self
             .sessions
@@ -238,6 +256,16 @@ impl SessionRegistry {
                         true,
                     )
                 }),
+            SessionBackend::Serial { commands } => commands
+                .try_send(crate::serial::SerialCommand::Data(data))
+                .map_err(|error| {
+                    AppError::serial(
+                        "SERIAL-IO-FAILED",
+                        "无法向串口会话写入数据",
+                        error.to_string(),
+                        true,
+                    )
+                }),
             SessionBackend::Mock { .. } => Err(AppError::invalid_session_operation()),
         }
     }
@@ -255,6 +283,7 @@ impl SessionRegistry {
                 .try_send(command)
                 .map_err(|error| AppError::session_command_failed(error.to_string())),
             SessionBackend::LocalPty { .. } => Err(AppError::local_pty_unsupported()),
+            SessionBackend::Serial { .. } => Err(AppError::serial_unsupported()),
             SessionBackend::Mock { .. } => Err(AppError::invalid_session_operation()),
         }
     }
@@ -289,6 +318,7 @@ impl SessionRegistry {
                     })?;
             }
             SessionBackend::Mock { .. } => {}
+            SessionBackend::Serial { .. } => {}
         }
         Ok(())
     }
@@ -674,6 +704,7 @@ impl SessionRegistry {
         match &entry.backend {
             SessionBackend::Ssh { commands } => Ok(commands.clone()),
             SessionBackend::LocalPty { .. } => Err(AppError::local_pty_unsupported()),
+            SessionBackend::Serial { .. } => Err(AppError::serial_unsupported()),
             SessionBackend::Mock { .. } => Err(AppError::invalid_session_operation()),
         }
     }
@@ -695,6 +726,9 @@ impl SessionRegistry {
             }
             SessionBackend::LocalPty { commands } => {
                 let _ = commands.try_send(LocalPtyCommand::Close);
+            }
+            SessionBackend::Serial { commands } => {
+                let _ = commands.try_send(crate::serial::SerialCommand::Close);
             }
         }
         Ok(())
@@ -725,6 +759,9 @@ impl SessionRegistry {
                     }
                     SessionBackend::LocalPty { commands } => {
                         let _ = commands.try_send(LocalPtyCommand::Close);
+                    }
+                    SessionBackend::Serial { commands } => {
+                        let _ = commands.try_send(crate::serial::SerialCommand::Close);
                     }
                 }
                 completions.push(session.completion);
@@ -980,6 +1017,49 @@ mod tests {
         let closer = tokio::spawn(async move {
             if matches!(rx2.recv().await, Some(LocalPtyCommand::Close)) {
                 let _ = completion_tx2.send(());
+            }
+        });
+        assert!(registry
+            .close_all_bounded(Duration::from_secs(1))
+            .await
+            .unwrap());
+        closer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn serial_session_supports_write_resize_noop_close_and_rejects_ssh_operations() {
+        use crate::serial::SerialCommand;
+
+        let registry = SessionRegistry::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
+        registry
+            .insert_serial("serial-1".to_owned(), tx, completion_rx)
+            .unwrap();
+
+        registry.write_data("serial-1", b"AT\r".to_vec()).unwrap();
+        match rx.recv().await.unwrap() {
+            SerialCommand::Data(data) => assert_eq!(data, b"AT\r"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        registry.resize("serial-1", 80, 24).unwrap();
+        assert_eq!(
+            registry
+                .list_remote_directory("serial-1", ".".to_owned(), None)
+                .await
+                .unwrap_err()
+                .code,
+            "SERIAL-UNSUPPORTED"
+        );
+        assert_eq!(
+            registry.collect_metrics("serial-1").await.unwrap_err().code,
+            "SERIAL-UNSUPPORTED"
+        );
+
+        let closer = tokio::spawn(async move {
+            if matches!(rx.recv().await, Some(SerialCommand::Close)) {
+                let _ = completion_tx.send(());
             }
         });
         assert!(registry

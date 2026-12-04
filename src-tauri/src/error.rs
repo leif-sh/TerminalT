@@ -286,6 +286,43 @@ impl AppError {
         )
     }
 
+    pub fn serial(
+        code: &'static str,
+        message: impl Into<String>,
+        details: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        Self::new(code, "serial", message, Some(details.into()), retryable)
+    }
+
+    pub fn serial_unsupported() -> Self {
+        Self::new(
+            "SERIAL-UNSUPPORTED",
+            "serial",
+            "串口会话不支持 SFTP、远程监控或 SSH 隧道",
+            Some("SSH-only operation was requested on a serial session".to_owned()),
+            false,
+        )
+    }
+
+    pub fn desktop(
+        code: &'static str,
+        message: impl Into<String>,
+        details: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        Self::new(code, "desktop", message, Some(details.into()), retryable)
+    }
+
+    pub fn container(
+        code: &'static str,
+        message: impl Into<String>,
+        details: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        Self::new(code, "container", message, Some(details.into()), retryable)
+    }
+
     fn new(
         code: &'static str,
         category: &'static str,

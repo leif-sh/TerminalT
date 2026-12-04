@@ -18,6 +18,7 @@ export interface RestorableSessionRef {
   backendType?: SessionBackendKind
   connectionId?: string
   localProfileId?: string
+  serialProfileId?: string
   title?: string
   reconnect: ReconnectPolicy
 }
@@ -131,6 +132,22 @@ export function resizeSplit(root: PaneNode, splitId: string, ratio: number): Pan
   return { ...root, children: [resizeSplit(root.children[0], splitId, safeRatio), resizeSplit(root.children[1], splitId, safeRatio)] }
 }
 
+export function swapPanes(root: PaneNode, paneIdA: string, paneIdB: string): PaneNode {
+  if (paneIdA === paneIdB) return root
+  const leafA = findLeaf(root, paneIdA)
+  const leafB = findLeaf(root, paneIdB)
+  if (!leafA || !leafB) return root
+  const replace = (node: PaneNode): PaneNode => {
+    if (node.type === 'leaf') {
+      if (node.id === paneIdA) return leafB
+      if (node.id === paneIdB) return leafA
+      return node
+    }
+    return { ...node, children: [replace(node.children[0]), replace(node.children[1])] }
+  }
+  return replace(root)
+}
+
 export function sanitizeWorkspace(value: unknown): WorkspaceSnapshot {
   if (!value || typeof value !== 'object') return emptyWorkspace()
   const input = value as Partial<WorkspaceSnapshot>
@@ -196,6 +213,15 @@ function sanitizeReference(value: unknown): RestorableSessionRef | undefined {
     return {
       backendType: 'localPty',
       localProfileId: input.localProfileId.trim().slice(0, 128),
+      ...(title ? { title } : {}),
+      reconnect,
+    }
+  }
+  if (input.backendType === 'serial') {
+    if (typeof input.serialProfileId !== 'string' || !input.serialProfileId.trim()) return undefined
+    return {
+      backendType: 'serial',
+      serialProfileId: input.serialProfileId.trim().slice(0, 128),
       ...(title ? { title } : {}),
       reconnect,
     }

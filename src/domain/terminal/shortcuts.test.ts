@@ -35,4 +35,12 @@ describe('terminal shortcuts', () => {
   it('falls back safely when persisted shortcuts conflict', () => {
     expect(normalizeShortcutBindings({ closePane: 'Ctrl+K', commandPalette: 'Ctrl+K' })).toEqual(defaultShortcutBindings)
   })
+
+  it('includes stage 18 zoom and fullscreen shortcuts with safe defaults', () => {
+    expect(defaultShortcutBindings.toggleZoomPane).toBe('Ctrl+Shift+Z')
+    expect(defaultShortcutBindings.toggleFullscreen).toBe('Ctrl+Alt+F')
+    const upgraded = normalizeShortcutBindings({ closePane: 'Ctrl+Shift+W' })
+    expect(upgraded.toggleZoomPane).toBe('Ctrl+Shift+Z')
+    expect(upgraded.toggleFullscreen).toBe('Ctrl+Alt+F')
+  })
 })

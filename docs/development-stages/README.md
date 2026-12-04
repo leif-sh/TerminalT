@@ -24,7 +24,7 @@
 | 15 | [SSH 进阶协议与连接资产升级](./STAGE_15_SSH_ADVANCED_AND_ASSETS.md) | Agent 转发、启动命令、编码支持、密钥管理、`~/.ssh/config` 导入、树形分组与共享凭据 | 专业运维 Beta |
 | 16 | [SFTP 深度工作流与现代远程编辑器](./STAGE_16_SFTP_WORKFLOW_AND_EDITOR.md) | 传输暂停/续传、交互式冲突确认、双栏/Follow CWD、CodeMirror 6 与外部编辑器联动 | 文件与编辑 RC |
 | 17 | [全维度监控、会话录制与批量运维增强](./STAGE_17_MONITORING_RECORDING_AND_BATCH_OPS.md) | CPU/磁盘/网络/进程监控、会话日志与 `.cast` 录制、高亮提醒、实时广播与批量 `exec` | 运维生产力 RC |
-| 18 | [桌面端高级窗口管理、国际化与扩展协议](../CONSOLE_TOOL_EVOLUTION_PLAN.md#46-阶段-18桌面端高级窗口管理国际化与扩展协议p2) | Zoom Pane、多窗口/托盘/Quake 热键、中英 i18n、串口/FIDO2/容器扩展 | 完整桌面控制台 |
+| 18 | [桌面端高级窗口管理、国际化与扩展协议](./STAGE_18_DESKTOP_INTEGRATION_I18N_AND_EXTENSIONS.md) | Zoom Pane、多窗口/托盘/Quake 热键、中英 i18n、串口/FIDO2/容器扩展 | 完整桌面控制台 |
 
 ## 执行规则
 

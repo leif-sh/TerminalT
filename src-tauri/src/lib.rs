@@ -1,7 +1,9 @@
 mod assets;
 mod authentication;
 mod connection_pool;
+mod containers;
 mod credentials;
+mod desktop_integration;
 mod diagnostics;
 mod error;
 mod known_hosts;
@@ -11,6 +13,7 @@ mod models;
 mod network;
 mod quick_commands;
 mod remote_watch;
+mod serial;
 mod session;
 mod session_log;
 mod settings;
@@ -20,6 +23,7 @@ mod ssh_keys;
 mod transfer_registry;
 mod tunnel;
 mod updater;
+mod window_manager;
 mod workspace;
 
 use chrono::Utc;
@@ -28,19 +32,22 @@ use models::{
     AgentIdentityInfo, AssetTransferSummary, AuthType, AuthenticationPromptResponse,
     BatchExecRequest, BatchExecResult, CastRecordingData, CommitSshConfigImportRequest,
     ConnectionAssetSnapshot, ConnectionGroup, ConnectionProfile, ConnectionProgressPayload,
-    ConnectionRequest, ConnectionTestResult, DeployPublicKeyRequest, DeployPublicKeyResult,
-    DetectedLocalShell, GenerateSshKeyRequest, GeneratedSshKeyInfo, GroupNameRequest,
-    HealthResponse, HostKeyAction, HostKeyApproval, HostKeyInspection, HostKeyStatus,
-    IdentityProfile, JumpHostRequest, KeepaliveSettings, LocalDirectoryListing,
-    LocalProfileSnapshot, LocalTerminalProfile, ProcessSignal, ReconnectSavedSessionRequest,
-    RemoteDirectoryListing, RemoteExecHostResult, RemoteExecStatus, RemoteProcessList,
-    RemoteWatchConflictAction, RemoteWatchEntry, SaveConnectionRequest, SaveIdentityRequest,
-    SaveLocalProfileRequest, SaveSftpBookmarkRequest, SaveTunnelRequest, SavedSessionRequest,
-    ScrollbackExportSummary, SessionBackendKind, SessionLogFormat, SessionLogStatus,
-    SessionOutputPayload, SessionState, SessionStatus, SessionStatusPayload, SftpBookmark,
-    SshAlgorithmPolicy, SshConfigImportPreview, SshConfigImportResult, StartLocalSessionRequest,
-    StartSessionLogRequest, TransferConflictPolicy, TransferConflictResponse, TransferDirection,
-    TransferTask, TunnelProfile, TunnelRuntimeState, WindowState,
+    ConnectionRequest, ConnectionTestResult, ContainerDiscoveryResult, DeployPublicKeyRequest,
+    DeployPublicKeyResult, DetachTabRequest, DetachedWindowInfo, DetectedLocalShell,
+    GenerateSshKeyRequest, GeneratedSshKeyInfo, GroupNameRequest, HealthResponse, HostKeyAction,
+    HostKeyApproval, HostKeyInspection, HostKeyStatus, IdentityProfile, JumpHostRequest,
+    KeepaliveSettings, LocalDirectoryListing, LocalProfileSnapshot, LocalTerminalProfile,
+    MergeTabRequest, ProcessSignal, ReconnectSavedSessionRequest, RemoteDirectoryListing,
+    RemoteExecHostResult, RemoteExecStatus, RemoteProcessList, RemoteWatchConflictAction,
+    RemoteWatchEntry, SaveConnectionRequest, SaveIdentityRequest, SaveLocalProfileRequest,
+    SaveSerialProfileRequest, SaveSftpBookmarkRequest, SaveTunnelRequest, SavedSessionRequest,
+    ScrollbackExportSummary, SerialPortInfo, SerialProfile, SerialProfileSnapshot,
+    SessionBackendKind, SessionLogFormat, SessionLogStatus, SessionOutputPayload, SessionState,
+    SessionStatus, SessionStatusPayload, SftpBookmark, SshAlgorithmPolicy, SshConfigImportPreview,
+    SshConfigImportResult, StartContainerSessionRequest, StartLocalSessionRequest,
+    StartSerialSessionRequest, StartSessionLogRequest, TransferConflictPolicy,
+    TransferConflictResponse, TransferDirection, TransferTask, TunnelProfile, TunnelRuntimeState,
+    WindowState,
 };
 use session::{OperationRegistry, SessionRegistry};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -64,12 +71,14 @@ fn load_settings(
 
 #[tauri::command]
 fn save_settings(
+    app: AppHandle,
     store: State<'_, settings::SettingsStore>,
     limiter: State<'_, transfer_registry::TransferLimiter>,
     settings: settings::AppSettings,
 ) -> Result<(), AppError> {
     store.save(&settings)?;
     limiter.set_max_concurrency(usize::from(settings.transfer_max_concurrency));
+    desktop_integration::sync_desktop_integration(&app, &settings)?;
     Ok(())
 }
 
@@ -268,10 +277,22 @@ fn cancel_update(store: State<'_, updater::UpdateStore>) {
 async fn install_update(
     app: AppHandle,
     store: State<'_, updater::UpdateStore>,
+    exit_state: State<'_, desktop_integration::AppExitState>,
 ) -> Result<(), AppError> {
     let (update, bytes) = store.take_prepared()?;
+    exit_state.mark_exiting();
     shutdown_runtime(&app, true).await?;
     updater::install(update, bytes, &app)
+}
+
+fn current_language(app: &AppHandle) -> String {
+    let Some(download) = app.path().download_dir().ok() else {
+        return "zh-CN".to_owned();
+    };
+    app.try_state::<settings::SettingsStore>()
+        .and_then(|store| store.load(&download).ok())
+        .map(|s| s.language)
+        .unwrap_or_else(|| "zh-CN".to_owned())
 }
 
 #[tauri::command]
@@ -283,26 +304,35 @@ fn list_connection_assets(
 
 #[tauri::command]
 fn save_connection_profile(
+    app: AppHandle,
     store: State<'_, assets::AssetStore>,
     request: SaveConnectionRequest,
 ) -> Result<ConnectionProfile, AppError> {
-    store.save_connection(request)
+    let profile = store.save_connection(request)?;
+    desktop_integration::rebuild_tray_menu(&app, &current_language(&app));
+    Ok(profile)
 }
 
 #[tauri::command]
 fn copy_connection_profile(
+    app: AppHandle,
     store: State<'_, assets::AssetStore>,
     connection_id: String,
 ) -> Result<ConnectionProfile, AppError> {
-    store.copy_connection(&connection_id)
+    let profile = store.copy_connection(&connection_id)?;
+    desktop_integration::rebuild_tray_menu(&app, &current_language(&app));
+    Ok(profile)
 }
 
 #[tauri::command]
 fn delete_connection_profile(
+    app: AppHandle,
     store: State<'_, assets::AssetStore>,
     connection_id: String,
 ) -> Result<(), AppError> {
-    store.delete_connection(&connection_id)
+    store.delete_connection(&connection_id)?;
+    desktop_integration::rebuild_tray_menu(&app, &current_language(&app));
+    Ok(())
 }
 
 #[tauri::command]
@@ -323,11 +353,143 @@ fn delete_identity_profile(
 
 #[tauri::command]
 fn toggle_connection_favorite(
+    app: AppHandle,
     store: State<'_, assets::AssetStore>,
     connection_id: String,
     favorite: bool,
 ) -> Result<ConnectionProfile, AppError> {
-    store.toggle_connection_favorite(&connection_id, favorite)
+    let profile = store.toggle_connection_favorite(&connection_id, favorite)?;
+    desktop_integration::rebuild_tray_menu(&app, &current_language(&app));
+    Ok(profile)
+}
+
+#[tauri::command]
+fn list_serial_ports() -> Result<Vec<SerialPortInfo>, AppError> {
+    serial::list_serial_ports()
+}
+
+#[tauri::command]
+fn list_serial_profiles(
+    store: State<'_, serial::SerialProfileStore>,
+) -> Result<SerialProfileSnapshot, AppError> {
+    store.load()
+}
+
+#[tauri::command]
+fn save_serial_profile(
+    store: State<'_, serial::SerialProfileStore>,
+    request: SaveSerialProfileRequest,
+) -> Result<SerialProfile, AppError> {
+    store.save_profile(request)
+}
+
+#[tauri::command]
+fn delete_serial_profile(
+    store: State<'_, serial::SerialProfileStore>,
+    profile_id: String,
+) -> Result<(), AppError> {
+    store.delete_profile(&profile_id)
+}
+
+#[tauri::command]
+async fn start_serial_session(
+    app: AppHandle,
+    sessions: State<'_, SessionRegistry>,
+    store: State<'_, serial::SerialProfileStore>,
+    diagnostics: State<'_, diagnostics::DiagnosticLog>,
+    request: StartSerialSessionRequest,
+) -> Result<SessionState, AppError> {
+    let config = serial::build_serial_open_config(request, &store)?;
+    serial::spawn_serial_session(app, &sessions, &diagnostics, config).await
+}
+
+#[tauri::command]
+async fn detect_container_targets() -> ContainerDiscoveryResult {
+    containers::detect_container_targets().await
+}
+
+#[tauri::command]
+async fn start_container_session(
+    app: AppHandle,
+    request: StartContainerSessionRequest,
+) -> Result<SessionState, AppError> {
+    containers::start_container_session(app, request).await
+}
+
+#[tauri::command]
+fn detach_workspace_tab(
+    app: AppHandle,
+    registry: State<'_, window_manager::DetachedWindowRegistry>,
+    request: DetachTabRequest,
+) -> Result<DetachedWindowInfo, AppError> {
+    window_manager::detach_tab(&app, &registry, request)
+}
+
+#[tauri::command]
+fn take_detached_tab_payload(
+    registry: State<'_, window_manager::DetachedWindowRegistry>,
+    window_label: String,
+) -> Result<Option<DetachTabRequest>, AppError> {
+    registry.take_payload(&window_label)
+}
+
+#[tauri::command]
+fn merge_detached_tab(
+    app: AppHandle,
+    registry: State<'_, window_manager::DetachedWindowRegistry>,
+    request: MergeTabRequest,
+) -> Result<(), AppError> {
+    window_manager::merge_tab(&app, &registry, request)
+}
+
+#[tauri::command]
+fn list_detached_windows(
+    registry: State<'_, window_manager::DetachedWindowRegistry>,
+) -> Result<Vec<DetachedWindowInfo>, AppError> {
+    registry.list()
+}
+
+#[tauri::command]
+fn toggle_fullscreen(app: AppHandle, window_label: Option<String>) -> Result<bool, AppError> {
+    let label = window_label.as_deref().unwrap_or("main");
+    let window = app.get_webview_window(label).ok_or_else(|| {
+        AppError::desktop(
+            "DESKTOP-WINDOW-NOT-FOUND",
+            "找不到指定的终端窗口",
+            format!("window {label} not found"),
+            false,
+        )
+    })?;
+    let current = window.is_fullscreen().unwrap_or(false);
+    let next = !current;
+    window.set_fullscreen(next).map_err(|error| {
+        AppError::desktop(
+            "DESKTOP-WINDOW-FAILED",
+            "无法切换全屏状态",
+            error.to_string(),
+            false,
+        )
+    })?;
+    Ok(next)
+}
+
+#[tauri::command]
+fn get_fullscreen(app: AppHandle, window_label: Option<String>) -> Result<bool, AppError> {
+    let label = window_label.as_deref().unwrap_or("main");
+    let window = app.get_webview_window(label).ok_or_else(|| {
+        AppError::desktop(
+            "DESKTOP-WINDOW-NOT-FOUND",
+            "找不到指定的终端窗口",
+            format!("window {label} not found"),
+            false,
+        )
+    })?;
+    Ok(window.is_fullscreen().unwrap_or(false))
+}
+
+#[tauri::command]
+fn trigger_quake_toggle(app: AppHandle, exit_state: State<'_, desktop_integration::AppExitState>) {
+    desktop_integration::toggle_main_window(&app, exit_state.is_quake_mode());
 }
 
 #[tauri::command]
@@ -1974,6 +2136,9 @@ pub fn run() {
         .manage(transfer_registry::TransferLimiter::default())
         .manage(transfer_registry::TransferConflictBroker::default())
         .manage(updater::UpdateStore::default())
+        .manage(desktop_integration::AppExitState::default())
+        .manage(desktop_integration::GlobalHotkeyManager::default())
+        .manage(window_manager::DetachedWindowRegistry::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
@@ -1984,12 +2149,12 @@ pub fn run() {
                 credentials::system_vault(),
             ));
             let settings_store = settings::SettingsStore::new(data_dir.join("settings.json"));
+            let mut initial_settings = settings::AppSettings::default();
             if let Ok(download_dir) = app.path().download_dir() {
-                if let Ok(initial_settings) = settings_store.load(&download_dir) {
+                if let Ok(loaded_settings) = settings_store.load(&download_dir) {
                     app.state::<transfer_registry::TransferLimiter>()
-                        .set_max_concurrency(usize::from(
-                            initial_settings.transfer_max_concurrency,
-                        ));
+                        .set_max_concurrency(usize::from(loaded_settings.transfer_max_concurrency));
+                    initial_settings = loaded_settings;
                 }
             }
             app.manage(settings_store);
@@ -2011,6 +2176,9 @@ pub fn run() {
             app.manage(local_pty::LocalProfileStore::new(
                 data_dir.join("local-profiles.json"),
             ));
+            app.manage(serial::SerialProfileStore::new(
+                data_dir.join("serial-profiles.json"),
+            ));
             let logs_dir = data_dir.join("logs");
             app.manage(session_log::SessionLogRegistry::new(
                 data_dir.clone(),
@@ -2027,6 +2195,35 @@ pub fn run() {
                 ),
             );
             app.manage(diagnostics);
+            if let Err(error) =
+                desktop_integration::setup_system_tray(app.handle(), &initial_settings.language)
+            {
+                log::warn!("Tray setup skipped: {}: {}", error.code, error.message);
+            }
+            if let Err(error) =
+                desktop_integration::sync_desktop_integration(app.handle(), &initial_settings)
+            {
+                log::warn!(
+                    "Initial desktop integration sync warning: {}: {}",
+                    error.code,
+                    error.message
+                );
+            }
+            if let Some(main_window) = app.get_webview_window("main") {
+                let main_handle = app.handle().clone();
+                let window_clone = main_window.clone();
+                main_window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        if main_handle
+                            .state::<desktop_integration::AppExitState>()
+                            .should_minimize_to_tray()
+                        {
+                            api.prevent_close();
+                            let _ = window_clone.hide();
+                        }
+                    }
+                });
+            }
             if let Some(state) = app.state::<settings::SettingsStore>().load_window() {
                 if let Some(window) = app.get_webview_window("main") {
                     let visible = window.available_monitors()?.iter().any(|monitor| {
@@ -2118,6 +2315,20 @@ pub fn run() {
             set_default_local_profile,
             start_local_session,
             restart_local_session,
+            list_serial_ports,
+            list_serial_profiles,
+            save_serial_profile,
+            delete_serial_profile,
+            start_serial_session,
+            detect_container_targets,
+            start_container_session,
+            detach_workspace_tab,
+            take_detached_tab_payload,
+            merge_detached_tab,
+            list_detached_windows,
+            toggle_fullscreen,
+            get_fullscreen,
+            trigger_quake_toggle,
             list_remote_directory,
             create_remote_directory,
             rename_remote_entry,
@@ -2184,6 +2395,14 @@ pub fn run() {
 
 async fn shutdown_runtime(app: &AppHandle, for_update: bool) -> Result<(), AppError> {
     let started = std::time::Instant::now();
+    app.state::<desktop_integration::AppExitState>()
+        .mark_exiting();
+    app.state::<desktop_integration::GlobalHotkeyManager>()
+        .shutdown_bounded();
+    window_manager::close_all_detached_windows(
+        app,
+        &app.state::<window_manager::DetachedWindowRegistry>(),
+    );
     let mut failures = Vec::new();
     if let Err(error) = app.state::<OperationRegistry>().cancel_all() {
         failures.push(error.code.to_owned());

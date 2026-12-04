@@ -2,7 +2,7 @@
 
 TerminalT 是一个本地优先的 Windows 桌面 SSH 客户端，基于 Tauri 2、React 19、TypeScript 和 Rust 开发。
 
-当前已完成阶段 0～16。应用支持安全 SSH 连接与本地 ConPTY 终端（PowerShell / CMD / Git Bash / WSL 探测、混排分屏与自定义配置）、SSH 进阶协议扩展（Agent 转发、启动命令、`TERM` 与环境变量、GBK/GB18030 编码、密钥生成与 SFTP 公钥部署、算法与压缩策略）、Schema v4 连接资产升级（嵌套树形分组与拖拽移动、标签收藏与批量操作、共享凭据模板与 `~/.ssh/config` 显式导入）、多标签与分屏工作区、WebGL/Unicode11 终端、可配置快捷键与全局命令面板（`Ctrl+K`）、SFTP 深度工作流（传输单任务/批量暂停恢复、`.part` 断点续传、交互式冲突确认、动态并发/带宽限速、双栏本地浏览与互拖、Follow Terminal CWD、持久化书签与过滤排序、符号链接与归属修改）、现代远程编辑器（CodeMirror 6 语法高亮/查找替换/大文件只读预览/编码换行切换，以及带远端冲突检测的外部编辑器联动同步）、代理/多跳/SSH 隧道、快速命令与基础监控、密码/私钥/Keyboard-Interactive/Windows OpenSSH Agent 认证、统一设置、版本化导入导出、脱敏诊断日志及签名自动更新。
+当前已完成阶段 0～18。应用支持安全 SSH 连接与本地 ConPTY 终端（PowerShell / CMD / Git Bash / WSL 探测、混排分屏与自定义配置）、串口/COM 控制台（Win32 COM 探测、保存串口配置）、Docker/Kubernetes 容器快捷交互、SSH 进阶协议扩展（OpenSSH 用户证书 `-cert.pub` 与 FIDO2/U2F `sk-*` Agent 认证、Agent 转发、启动命令、`TERM` 与环境变量、GBK/GB18030 编码、密钥生成与 SFTP 公钥部署、算法与压缩策略）、Schema v4 连接资产升级（嵌套树形分组与拖拽移动、标签收藏与批量操作、共享凭据模板与 `~/.ssh/config` 显式导入）、多标签/分屏与桌面级多窗口工作区（Zoom Pane、拖拽互换窗格、标签独立窗口分离/合并、系统托盘、`Ctrl+Alt+T` 全局热键与 Quake 下拉模式、全屏专注模式）、完整中英双语国际化（`zh-CN` / `en-US`）、WebGL/Unicode11 终端、可配置快捷键与全局命令面板（`Ctrl+K`）、SFTP 深度工作流、现代远程编辑器、全维度服务器监控与进程管理、物理隔离的会话日志与 `.cast` 录制回放、分屏实时广播与并行批量 `exec`、代理/多跳/SSH 隧道、快速命令分组、版本化导入导出、脱敏诊断日志及签名自动更新。
 
 ## 本地开发
 
@@ -61,3 +61,9 @@ npm run release:audit
 - [阶段 16 开发文档](./docs/development-stages/STAGE_16_SFTP_WORKFLOW_AND_EDITOR.md)
 - [阶段 16 架构说明](./docs/architecture/STAGE_16_SFTP_WORKFLOW_AND_EDITOR.md)
 - [阶段 16 验收记录](./docs/testing/STAGE_16_ACCEPTANCE.md)
+- [阶段 17 开发文档](./docs/development-stages/STAGE_17_MONITORING_RECORDING_AND_BATCH_OPS.md)
+- [阶段 17 架构说明](./docs/architecture/STAGE_17_MONITORING_RECORDING_AND_BATCH_OPS.md)
+- [阶段 17 验收记录](./docs/testing/STAGE_17_ACCEPTANCE.md)
+- [阶段 18 开发文档](./docs/development-stages/STAGE_18_DESKTOP_INTEGRATION_I18N_AND_EXTENSIONS.md)
+- [阶段 18 架构说明](./docs/architecture/STAGE_18_DESKTOP_INTEGRATION_I18N_AND_EXTENSIONS.md)
+- [阶段 18 验收记录](./docs/testing/STAGE_18_ACCEPTANCE.md)

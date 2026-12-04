@@ -1,3 +1,5 @@
+import type { AppLocale } from '../../lib/i18n'
+
 export type ShortcutAction =
   | 'commandPalette'
   | 'closePane'
@@ -8,6 +10,8 @@ export type ShortcutAction =
   | 'focusNextPane'
   | 'toggleSftp'
   | 'toggleOperations'
+  | 'toggleZoomPane'
+  | 'toggleFullscreen'
 
 export type ShortcutBindings = Record<ShortcutAction, string>
 
@@ -27,7 +31,27 @@ export const SHORTCUT_ACTION_META: readonly ShortcutActionMeta[] = [
   { action: 'focusNextPane', label: '聚焦下一个窗格', hint: '按顺序切换到后一个分屏窗格' },
   { action: 'toggleSftp', label: '切换文件面板', hint: '展开或收起当前活动会话的 SFTP 文件面板' },
   { action: 'toggleOperations', label: '切换运维面板', hint: '展开或收起快速命令、广播与服务器监控面板' },
+  { action: 'toggleZoomPane', label: '最大化/还原当前窗格', hint: '临时全尺寸聚焦当前窗格，保持同标签其余会话不断开' },
+  { action: 'toggleFullscreen', label: '切换专注全屏模式', hint: '隐藏窗口边框以全屏专注终端操作（亦可使用 F11）' },
 ]
+
+const SHORTCUT_ACTION_META_EN: readonly ShortcutActionMeta[] = [
+  { action: 'commandPalette', label: 'Command Palette', hint: 'Search hosts, tabs, quick commands, and workspace actions' },
+  { action: 'closePane', label: 'Close Active Pane', hint: 'Close the focused terminal pane or tab' },
+  { action: 'cycleTab', label: 'Next Tab', hint: 'Cycle through open workspace tabs' },
+  { action: 'splitHorizontal', label: 'Split Right', hint: 'Split the active pane horizontally' },
+  { action: 'splitVertical', label: 'Split Down', hint: 'Split the active pane vertically' },
+  { action: 'focusPrevPane', label: 'Focus Previous Pane', hint: 'Move focus to the previous split pane' },
+  { action: 'focusNextPane', label: 'Focus Next Pane', hint: 'Move focus to the next split pane' },
+  { action: 'toggleSftp', label: 'Toggle Files Panel', hint: 'Show or hide the SFTP panel for the active SSH session' },
+  { action: 'toggleOperations', label: 'Toggle Ops Panel', hint: 'Show or hide quick commands, monitoring, and batch tools' },
+  { action: 'toggleZoomPane', label: 'Zoom / Restore Pane', hint: 'Temporarily maximize the active pane without closing siblings' },
+  { action: 'toggleFullscreen', label: 'Toggle Fullscreen Focus', hint: 'Toggle fullscreen focus mode (also bound to F11)' },
+]
+
+export function getShortcutActionMeta(locale: AppLocale): readonly ShortcutActionMeta[] {
+  return locale === 'en-US' ? SHORTCUT_ACTION_META_EN : SHORTCUT_ACTION_META
+}
 
 export const defaultShortcutBindings: ShortcutBindings = {
   commandPalette: 'Ctrl+K',
@@ -39,6 +63,8 @@ export const defaultShortcutBindings: ShortcutBindings = {
   focusNextPane: 'Ctrl+Alt+ArrowRight',
   toggleSftp: 'Ctrl+Shift+F',
   toggleOperations: 'Ctrl+Shift+O',
+  toggleZoomPane: 'Ctrl+Shift+Z',
+  toggleFullscreen: 'Ctrl+Alt+F',
 }
 
 export const RESERVED_SHELL_SHORTCUTS = new Set([

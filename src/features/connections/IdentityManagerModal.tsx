@@ -21,6 +21,7 @@ interface IdentityDraft {
   secret: string
   rememberCredential: boolean
   privateKeyPath: string
+  certificatePath: string
   agentKeyFingerprint: string
   note: string
 }
@@ -32,6 +33,7 @@ const emptyDraft: IdentityDraft = {
   secret: '',
   rememberCredential: true,
   privateKeyPath: '',
+  certificatePath: '',
   agentKeyFingerprint: '',
   note: '',
 }
@@ -45,6 +47,7 @@ function draftFromIdentity(identity: IdentityProfile): IdentityDraft {
     secret: '',
     rememberCredential: Boolean(identity.credentialRef),
     privateKeyPath: identity.privateKeyPath ?? '',
+    certificatePath: identity.certificatePath ?? '',
     agentKeyFingerprint: identity.agentKeyFingerprint ?? '',
     note: identity.note ?? '',
   }
@@ -96,6 +99,17 @@ export function IdentityManagerModal({ open: visible, identities, onClose, onCha
     if (typeof selected === 'string') setDraft((current) => ({ ...current, privateKeyPath: selected }))
   }
 
+  const selectCertFile = async () => {
+    let defaultPath: string | undefined
+    try {
+      defaultPath = await join(await homeDir(), '.ssh')
+    } catch {
+      // Browser preview fallback
+    }
+    const selected = await open({ multiple: false, directory: false, title: '选择 OpenSSH 用户证书（-cert.pub）', defaultPath })
+    if (typeof selected === 'string') setDraft((current) => ({ ...current, certificatePath: selected }))
+  }
+
   const submit = async () => {
     setError(undefined)
     setStatus(undefined)
@@ -107,6 +121,7 @@ export function IdentityManagerModal({ open: visible, identities, onClose, onCha
       secret: draft.secret || undefined,
       rememberCredential: ['password', 'privateKey'].includes(draft.authType) && draft.rememberCredential,
       privateKeyPath: draft.authType === 'privateKey' ? draft.privateKeyPath.trim() : undefined,
+      certificatePath: draft.authType === 'privateKey' ? draft.certificatePath.trim() || undefined : undefined,
       agentKeyFingerprint: draft.authType === 'agent' ? draft.agentKeyFingerprint || undefined : undefined,
       note: draft.note.trim() || undefined,
     }
@@ -220,6 +235,13 @@ export function IdentityManagerModal({ open: visible, identities, onClose, onCha
                   </div>
                 </label>
                 <label className="form-field">
+                  <span>OpenSSH 用户证书（可选）</span>
+                  <div className="path-input">
+                    <input value={draft.certificatePath} onChange={(event) => setDraft((current) => ({ ...current, certificatePath: event.target.value }))} placeholder="选择 -cert.pub 证书文件" />
+                    <button type="button" onClick={() => void selectCertFile()}><Icon name="folder" />选择</button>
+                  </div>
+                </label>
+                <label className="form-field">
                   <span>私钥口令（可选）</span>
                   <div className="secret-input">
                     <input type={showSecret ? 'text' : 'password'} value={draft.secret} onChange={(event) => setDraft((current) => ({ ...current, secret: event.target.value }))} />
@@ -236,6 +258,8 @@ export function IdentityManagerModal({ open: visible, identities, onClose, onCha
                   <option value="">自动尝试全部公钥</option>
                   {agentIdentities.map((identity) => (
                     <option key={identity.fingerprintSha256} value={identity.fingerprintSha256}>
+                      {identity.isHardwareKey ? '[FIDO2/SK] ' : ''}
+                      {identity.isCertificate ? '[CERT] ' : ''}
                       {identity.algorithm} · {identity.comment || identity.fingerprintSha256}
                     </option>
                   ))}

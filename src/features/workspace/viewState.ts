@@ -12,10 +12,30 @@ export function newlyAttachedSftpPanes(
   next: Record<string, string>,
   sessions: readonly Pick<SessionState, 'id' | 'backend'>[] = [],
 ): string[] {
-  const localIds = new Set(sessions.filter((session) => session.backend === 'localPty').map((session) => session.id))
+  const nonSshIds = new Set(
+    sessions
+      .filter((session) => session.backend === 'localPty' || session.backend === 'serial')
+      .map((session) => session.id),
+  )
   return Object.entries(next)
-    .filter(([paneId, sessionId]) => previous[paneId] !== sessionId && !localIds.has(sessionId))
+    .filter(([paneId, sessionId]) => previous[paneId] !== sessionId && !nonSshIds.has(sessionId))
     .map(([paneId]) => paneId)
+}
+
+export function reconcileZoomedPane(
+  zoomedByTab: Record<string, string>,
+  tab: WorkspaceTab | undefined,
+): Record<string, string> {
+  if (!tab) return zoomedByTab
+  const currentZoom = zoomedByTab[tab.id]
+  if (!currentZoom) return zoomedByTab
+  const leaves = leafNodes(tab.root)
+  if (leaves.length <= 1 || !leaves.some((leaf) => leaf.id === currentZoom)) {
+    const next = { ...zoomedByTab }
+    delete next[tab.id]
+    return next
+  }
+  return zoomedByTab
 }
 
 export function connectedPaneIdsForTab(

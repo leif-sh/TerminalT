@@ -954,9 +954,21 @@ async fn connect_authenticated_over_stream(
         }
         AuthType::PrivateKey => {
             let path = request.private_key_path.take().unwrap_or_default();
+            let cert_path = request
+                .certificate_path
+                .take()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty());
             let passphrase = request.private_key_passphrase.take().map(Zeroizing::new);
-            let key = tokio::task::spawn_blocking(move || {
-                load_secret_key(path, passphrase.as_ref().map(|value| value.as_str()))
+            let (key, cert) = tokio::task::spawn_blocking(move || {
+                let key = load_secret_key(path, passphrase.as_ref().map(|value| value.as_str()))
+                    .map_err(map_private_key_error)?;
+                let cert = if let Some(cert_file) = cert_path {
+                    Some(load_openssh_user_certificate(&cert_file)?)
+                } else {
+                    None
+                };
+                Ok::<_, AppError>((key, cert))
             })
             .await
             .map_err(|error| {
@@ -966,20 +978,26 @@ async fn connect_authenticated_over_stream(
                     error.to_string(),
                     true,
                 )
-            })?
-            .map_err(map_private_key_error)?;
-            let hash_algorithm = handle
-                .best_supported_rsa_hash()
-                .await
-                .map_err(map_russh_error)?
-                .flatten();
-            handle
-                .authenticate_publickey(
-                    request.username.clone(),
-                    PrivateKeyWithHashAlg::new(Arc::new(key), hash_algorithm),
-                )
-                .await
-                .map_err(map_russh_error)?
+            })??;
+            if let Some(certificate) = cert {
+                handle
+                    .authenticate_openssh_cert(request.username.clone(), Arc::new(key), certificate)
+                    .await
+                    .map_err(map_russh_error)?
+            } else {
+                let hash_algorithm = handle
+                    .best_supported_rsa_hash()
+                    .await
+                    .map_err(map_russh_error)?
+                    .flatten();
+                handle
+                    .authenticate_publickey(
+                        request.username.clone(),
+                        PrivateKeyWithHashAlg::new(Arc::new(key), hash_algorithm),
+                    )
+                    .await
+                    .map_err(map_russh_error)?
+            }
         }
         AuthType::KeyboardInteractive => {
             authenticate_keyboard_interactive(&mut handle, request, authentication_context).await?
@@ -989,6 +1007,7 @@ async fn connect_authenticated_over_stream(
                 &mut handle,
                 &request.username,
                 request.agent_key_fingerprint.as_deref(),
+                authentication_context,
             )
             .await?
         }
@@ -1306,24 +1325,88 @@ async fn authenticate_keyboard_interactive(
     ))
 }
 
+fn load_openssh_user_certificate(path: &str) -> Result<ssh_key::Certificate, AppError> {
+    if path.contains(['\0', '\r', '\n']) {
+        return Err(AppError::ssh(
+            "AUTH-CERT-INVALID",
+            "SSH 证书路径无效",
+            "certificate path contains control characters",
+            false,
+        ));
+    }
+    let metadata = std::fs::metadata(path).map_err(|error| {
+        AppError::ssh(
+            "AUTH-CERT-INVALID",
+            "无法读取所选 SSH 证书文件",
+            error.to_string(),
+            false,
+        )
+    })?;
+    if !metadata.is_file() || metadata.len() > 64 * 1024 {
+        return Err(AppError::ssh(
+            "AUTH-CERT-INVALID",
+            "SSH 证书文件无效或超过 64 KB 上限",
+            format!("invalid cert file size={}", metadata.len()),
+            false,
+        ));
+    }
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        AppError::ssh(
+            "AUTH-CERT-INVALID",
+            "无法读取 OpenSSH 证书文本",
+            error.to_string(),
+            false,
+        )
+    })?;
+    let cert = ssh_key::Certificate::from_openssh(text.trim()).map_err(|error| {
+        AppError::ssh(
+            "AUTH-CERT-INVALID",
+            "SSH 证书格式无效，请选择标准 OpenSSH 公钥证书（-cert.pub）",
+            error.to_string(),
+            false,
+        )
+    })?;
+    if cert.cert_type() != ssh_key::certificate::CertType::User {
+        return Err(AppError::ssh(
+            "AUTH-CERT-INVALID",
+            "仅支持 OpenSSH 用户证书（User Certificate）",
+            format!("unexpected certificate type: {:?}", cert.cert_type()),
+            false,
+        ));
+    }
+    Ok(cert)
+}
+
+pub(crate) fn classify_agent_algorithm(algorithm: &str) -> (bool, bool) {
+    let lower = algorithm.trim().to_ascii_lowercase();
+    let is_certificate = lower.ends_with("-cert-v01@openssh.com");
+    let is_hardware_key = lower.starts_with("sk-");
+    (is_certificate, is_hardware_key)
+}
+
+fn agent_identity_fingerprint(identity: &AgentIdentity) -> String {
+    match identity {
+        AgentIdentity::PublicKey { key, .. } => {
+            key.fingerprint(russh::keys::HashAlg::Sha256).to_string()
+        }
+        AgentIdentity::Certificate { certificate, .. } => {
+            ssh_key::PublicKey::from(certificate.public_key().clone())
+                .fingerprint(russh::keys::HashAlg::Sha256)
+                .to_string()
+        }
+    }
+}
+
 async fn authenticate_with_agent(
     handle: &mut client::Handle<VerifiedHandler>,
     username: &str,
     preferred_fingerprint: Option<&str>,
+    context: Option<AuthenticationContext<'_>>,
 ) -> Result<russh::client::AuthResult, AppError> {
     let mut agent = connect_system_agent().await?;
-    let identities = agent.request_identities().await.map_err(map_agent_error)?;
-    let mut identities = identities
-        .into_iter()
-        .filter_map(|identity| match identity {
-            AgentIdentity::PublicKey { key, comment } => Some((key, comment)),
-            AgentIdentity::Certificate { .. } => None,
-        })
-        .collect::<Vec<_>>();
+    let mut identities = agent.request_identities().await.map_err(map_agent_error)?;
     if let Some(preferred) = preferred_fingerprint {
-        identities.sort_by_key(|(key, _)| {
-            key.fingerprint(russh::keys::HashAlg::Sha256).to_string() != preferred
-        });
+        identities.sort_by_key(|identity| agent_identity_fingerprint(identity) != preferred);
     }
     let hash_algorithm = handle
         .best_supported_rsa_hash()
@@ -1331,19 +1414,60 @@ async fn authenticate_with_agent(
         .map_err(map_russh_error)?
         .flatten();
     let mut attempted = false;
-    for (key, _) in identities {
+    for identity in identities {
         attempted = true;
-        let result = handle
-            .authenticate_publickey_with(username.to_owned(), key, hash_algorithm, &mut agent)
-            .await
-            .map_err(|error| {
-                AppError::ssh(
-                    "AUTH-AGENT-SIGN-FAILED",
-                    "SSH Agent 未能完成签名",
-                    error.to_string(),
-                    true,
+        let algorithm = match &identity {
+            AgentIdentity::PublicKey { key, .. } => key.algorithm().to_string(),
+            AgentIdentity::Certificate { certificate, .. } => certificate.algorithm().to_string(),
+        };
+        let (_, is_hardware_key) = classify_agent_algorithm(&algorithm);
+        if is_hardware_key {
+            if let Some(ctx) = context {
+                emit_route_progress(
+                    ctx.app,
+                    ctx.operation_id,
+                    SessionStatus::Authenticating,
+                    "正在请求 FIDO2/U2F 硬件安全密钥签名，请按设备提示触碰确认…",
+                );
+            }
+        }
+        let result = match identity {
+            AgentIdentity::PublicKey { key, .. } => handle
+                .authenticate_publickey_with(username.to_owned(), key, hash_algorithm, &mut agent)
+                .await
+                .map_err(|error| {
+                    AppError::ssh(
+                        "AUTH-AGENT-SIGN-FAILED",
+                        if is_hardware_key {
+                            "FIDO2/U2F 硬件密钥签名未完成或被取消"
+                        } else {
+                            "SSH Agent 未能完成签名"
+                        },
+                        error.to_string(),
+                        true,
+                    )
+                })?,
+            AgentIdentity::Certificate { certificate, .. } => handle
+                .authenticate_certificate_with(
+                    username.to_owned(),
+                    certificate,
+                    hash_algorithm,
+                    &mut agent,
                 )
-            })?;
+                .await
+                .map_err(|error| {
+                    AppError::ssh(
+                        "AUTH-AGENT-SIGN-FAILED",
+                        if is_hardware_key {
+                            "FIDO2/U2F 证书签名未完成或被取消"
+                        } else {
+                            "SSH Agent 证书未能完成签名"
+                        },
+                        error.to_string(),
+                        true,
+                    )
+                })?,
+        };
         if result.success() {
             return Ok(result);
         }
@@ -1355,11 +1479,11 @@ async fn authenticate_with_agent(
             "AUTH-AGENT-NO-KEYS"
         },
         if attempted {
-            "服务器未接受 SSH Agent 中的密钥"
+            "服务器未接受 SSH Agent 中的密钥或证书"
         } else {
             "SSH Agent 中没有可用密钥"
         },
-        "no plain SSH agent identity authenticated successfully",
+        "no SSH agent identity authenticated successfully",
         true,
     ))
 }
@@ -1369,13 +1493,34 @@ pub async fn list_agent_identities() -> Result<Vec<AgentIdentityInfo>, AppError>
     let identities = agent.request_identities().await.map_err(map_agent_error)?;
     Ok(identities
         .into_iter()
-        .filter_map(|identity| match identity {
-            AgentIdentity::PublicKey { key, comment } => Some(AgentIdentityInfo {
-                fingerprint_sha256: key.fingerprint(russh::keys::HashAlg::Sha256).to_string(),
-                algorithm: key.algorithm().to_string(),
+        .map(|identity| match identity {
+            AgentIdentity::PublicKey { key, comment } => {
+                let algorithm = key.algorithm().to_string();
+                let (is_certificate, is_hardware_key) = classify_agent_algorithm(&algorithm);
+                AgentIdentityInfo {
+                    fingerprint_sha256: key.fingerprint(russh::keys::HashAlg::Sha256).to_string(),
+                    algorithm,
+                    comment,
+                    is_certificate,
+                    is_hardware_key,
+                }
+            }
+            AgentIdentity::Certificate {
+                certificate,
                 comment,
-            }),
-            AgentIdentity::Certificate { .. } => None,
+            } => {
+                let algorithm = certificate.algorithm().to_string();
+                let (_, is_hardware_key) = classify_agent_algorithm(&algorithm);
+                AgentIdentityInfo {
+                    fingerprint_sha256: ssh_key::PublicKey::from(certificate.public_key().clone())
+                        .fingerprint(russh::keys::HashAlg::Sha256)
+                        .to_string(),
+                    algorithm,
+                    comment,
+                    is_certificate: true,
+                    is_hardware_key,
+                }
+            }
         })
         .collect())
 }
@@ -5378,6 +5523,26 @@ mod tests {
             })
         }
 
+        async fn auth_openssh_certificate(
+            &mut self,
+            user: &str,
+            certificate: &ssh_key::Certificate,
+        ) -> Result<Auth, Self::Error> {
+            Ok(
+                if user == "terminalt"
+                    && certificate.cert_type() == ssh_key::certificate::CertType::User
+                    && certificate
+                        .valid_principals()
+                        .iter()
+                        .any(|principal| principal == user)
+                {
+                    Auth::Accept
+                } else {
+                    Auth::reject()
+                },
+            )
+        }
+
         async fn auth_keyboard_interactive<'a>(
             &'a mut self,
             user: &str,
@@ -5713,6 +5878,7 @@ eth0: 100000 100 0 0 0 0 0 0 50000 50 0 0 0 0 0 0
             auth_type,
             password: Some("test-secret".to_owned()),
             private_key_path: None,
+            certificate_path: None,
             private_key_passphrase: None,
             agent_key_fingerprint: None,
             proxy: None,
@@ -7350,5 +7516,92 @@ eth0: 100000 100 0 0 0 0 0 0 50000 50 0 0 0 0 0 0
                 .await;
         }
         server_task.abort();
+    }
+
+    #[test]
+    fn classifies_standard_certificate_and_fido2_agent_algorithms() {
+        assert_eq!(
+            super::classify_agent_algorithm("ssh-ed25519"),
+            (false, false)
+        );
+        assert_eq!(
+            super::classify_agent_algorithm("ssh-ed25519-cert-v01@openssh.com"),
+            (true, false)
+        );
+        assert_eq!(
+            super::classify_agent_algorithm("sk-ssh-ed25519@openssh.com"),
+            (false, true)
+        );
+        assert_eq!(
+            super::classify_agent_algorithm("sk-ecdsa-sha2-nistp256-cert-v01@openssh.com"),
+            (true, true)
+        );
+    }
+
+    #[tokio::test]
+    async fn openssh_user_certificate_authentication_and_malformed_cert_rejection() {
+        let (address, fingerprint, server) = start_server().await;
+        let directory = tempfile::tempdir().unwrap();
+        let key_path = directory.path().join("id_ed25519");
+        let cert_path = directory.path().join("id_ed25519-cert.pub");
+
+        let user_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        std::fs::write(
+            &key_path,
+            user_key
+                .to_openssh(ssh_key::LineEnding::LF)
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+
+        let ca_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut builder = ssh_key::certificate::Builder::new(
+            vec![1u8; 16],
+            user_key.public_key().key_data().clone(),
+            now_secs.saturating_sub(60),
+            now_secs + 3600,
+        )
+        .unwrap();
+        builder
+            .cert_type(ssh_key::certificate::CertType::User)
+            .unwrap()
+            .key_id("terminalt-test-cert")
+            .unwrap()
+            .valid_principal("terminalt")
+            .unwrap();
+        let cert = builder.sign(&ca_key).unwrap();
+        std::fs::write(&cert_path, cert.to_openssh().unwrap().as_bytes()).unwrap();
+
+        let mut connection = request(address, AuthType::PrivateKey);
+        connection.password = None;
+        connection.private_key_path = Some(key_path.to_string_lossy().into_owned());
+        connection.certificate_path = Some(cert_path.to_string_lossy().into_owned());
+
+        let (handle, _, _, _) = connect_authenticated(&mut connection, &fingerprint, None)
+            .await
+            .unwrap();
+        handle
+            .disconnect(russh::Disconnect::ByApplication, "cert test complete", "")
+            .await
+            .unwrap();
+
+        let bad_cert_path = directory.path().join("bad-cert.pub");
+        std::fs::write(&bad_cert_path, b"not-an-openssh-certificate").unwrap();
+        let mut bad_conn = request(address, AuthType::PrivateKey);
+        bad_conn.password = None;
+        bad_conn.private_key_path = Some(key_path.to_string_lossy().into_owned());
+        bad_conn.certificate_path = Some(bad_cert_path.to_string_lossy().into_owned());
+        let err = match connect_authenticated(&mut bad_conn, &fingerprint, None).await {
+            Ok(_) => panic!("malformed certificate unexpectedly authenticated"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, "AUTH-CERT-INVALID");
+
+        server.abort();
     }
 }

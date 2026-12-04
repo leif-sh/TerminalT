@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { ENVIRONMENT_TAG_META } from '../../domain/connection/types'
+import { useI18n } from '../../lib/i18n'
 import { Icon } from '../../components/Icon'
 import { filterPaletteItems, PALETTE_KIND_LABEL, type PaletteItem } from './search'
 
@@ -11,6 +12,7 @@ interface CommandPaletteProps {
 }
 
 export function CommandPalette({ open, items, shortcutHint, onClose }: CommandPaletteProps) {
+  const { locale, t } = useI18n()
   const [query, setQuery] = useState('')
   const [selectedIndex, setSelectedIndex] = useState(0)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -79,7 +81,7 @@ export function CommandPalette({ open, items, shortcutHint, onClose }: CommandPa
         className="command-palette"
         role="dialog"
         aria-modal="true"
-        aria-label="全局命令面板"
+        aria-label={t('commandPaletteLabel')}
         onKeyDown={handleKeyDown}
       >
         <div className="command-palette-input">
@@ -88,14 +90,14 @@ export function CommandPalette({ open, items, shortcutHint, onClose }: CommandPa
             ref={inputRef}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="搜索连接、切换标签、快速命令或工作区操作…"
-            aria-label="搜索命令面板"
+            placeholder={t('commandPalettePlaceholder')}
+            aria-label={t('commandPaletteLabel')}
           />
           <kbd>{shortcutHint}</kbd>
         </div>
-        <div className="command-palette-list" role="listbox" aria-label="命令面板结果">
+        <div className="command-palette-list" role="listbox" aria-label={t('commandPaletteLabel')}>
           {filtered.length === 0 ? (
-            <div className="command-palette-empty">未找到匹配的连接或命令</div>
+            <div className="command-palette-empty">{t('commandPaletteEmpty')}</div>
           ) : (
             filtered.slice(0, 30).map((item, index) => {
               const env = item.environmentTag ? ENVIRONMENT_TAG_META[item.environmentTag] : undefined
@@ -109,7 +111,7 @@ export function CommandPalette({ open, items, shortcutHint, onClose }: CommandPa
                   onMouseEnter={() => setSelectedIndex(index)}
                   onClick={() => execute(item)}
                 >
-                  <span className="command-palette-kind">{PALETTE_KIND_LABEL[item.kind]}</span>
+                  <span className="command-palette-kind">{PALETTE_KIND_LABEL[item.kind][locale]}</span>
                   <span className="command-palette-main">
                     <strong>{item.title}</strong>
                     {item.subtitle && <small>{item.subtitle}</small>}
@@ -128,8 +130,8 @@ export function CommandPalette({ open, items, shortcutHint, onClose }: CommandPa
           )}
         </div>
         <footer className="command-palette-footer">
-          <span>↑↓ 选择 · Enter 执行 · Esc 关闭</span>
-          <span>{filtered.length} 项可用</span>
+          <span>{t('commandPaletteFooter')}</span>
+          <span>{locale === 'en-US' ? `${filtered.length} available` : `${filtered.length} 项可用`}</span>
         </footer>
       </section>
     </div>

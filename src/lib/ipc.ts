@@ -1,11 +1,14 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type {
+  SessionBackendKind,
   SessionOutputPayload,
   SessionState,
+  SessionStatus,
   SessionStatusPayload,
   TerminalSize,
 } from '../domain/session/types'
+import { getCurrentLocale, localizeErrorMessage } from './i18n'
 import type {
   AgentIdentityInfo,
   AssetTransferSummary,
@@ -71,6 +74,17 @@ import type {
   SaveLocalProfileRequest,
   StartLocalSessionRequest,
 } from '../domain/local/types'
+import type {
+  SaveSerialProfileRequest,
+  SerialPortInfo,
+  SerialProfile,
+  SerialProfileSnapshot,
+  StartSerialSessionRequest,
+} from '../domain/serial/types'
+import type {
+  ContainerDiscoveryResult,
+  StartContainerSessionRequest,
+} from '../domain/containers/types'
 
 export interface HealthResponse {
   status: 'ok'
@@ -1338,13 +1352,208 @@ export async function listenToRemoteWatchStatus(handler: RemoteWatchHandler): Pr
   return listen<RemoteWatchStatusPayload>('remote-watch-status', (event) => handler(event.payload))
 }
 
+export interface DetachedSessionTransfer {
+  paneId: string
+  sessionId: string
+  title: string
+  backend: SessionBackendKind
+  status: SessionStatus
+  startedAt: string
+  reconnectSourceJson: unknown
+}
+
+export interface DetachTabRequest {
+  tabJson: unknown
+  title: string
+  sessions: DetachedSessionTransfer[]
+}
+
+export interface DetachedWindowInfo {
+  label: string
+  title: string
+  sessionCount: number
+}
+
+export interface MergeTabRequest {
+  windowLabel: string
+  tabJson: unknown
+  sessions: DetachedSessionTransfer[]
+}
+
+export interface TrayActionPayload {
+  kind: string
+  targetId?: string
+}
+
+const previewSerialProfilesKey = 'terminalt-preview-serial-profiles-v1'
+
+export async function listSerialPorts(): Promise<SerialPortInfo[]> {
+  if (!isTauriRuntime()) {
+    return [{ portName: 'COM3', description: 'Preview USB-Serial Port', devicePath: '\\Device\\Serial0' }]
+  }
+  return invoke<SerialPortInfo[]>('list_serial_ports')
+}
+
+export async function listSerialProfiles(): Promise<SerialProfileSnapshot> {
+  if (!isTauriRuntime()) {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(previewSerialProfilesKey) ?? 'null') as SerialProfileSnapshot | null
+      return parsed ?? { schemaVersion: 1, profiles: [] }
+    } catch {
+      return { schemaVersion: 1, profiles: [] }
+    }
+  }
+  return invoke<SerialProfileSnapshot>('list_serial_profiles')
+}
+
+export async function saveSerialProfile(request: SaveSerialProfileRequest): Promise<SerialProfile> {
+  if (!isTauriRuntime()) {
+    const current = await listSerialProfiles()
+    const now = new Date().toISOString()
+    const id = request.id ?? crypto.randomUUID()
+    const existing = current.profiles.find((p) => p.id === id)
+    const saved: SerialProfile = {
+      id,
+      name: request.name.trim(),
+      portName: request.portName.trim().toUpperCase(),
+      baudRate: request.baudRate,
+      dataBits: request.dataBits,
+      stopBits: request.stopBits,
+      parity: request.parity,
+      flowControl: request.flowControl,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    }
+    const next: SerialProfileSnapshot = {
+      schemaVersion: 1,
+      profiles: [...current.profiles.filter((p) => p.id !== id), saved],
+    }
+    localStorage.setItem(previewSerialProfilesKey, JSON.stringify(next))
+    return saved
+  }
+  return invoke<SerialProfile>('save_serial_profile', { request })
+}
+
+export async function deleteSerialProfile(profileId: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    const current = await listSerialProfiles()
+    localStorage.setItem(
+      previewSerialProfilesKey,
+      JSON.stringify({ schemaVersion: 1, profiles: current.profiles.filter((p) => p.id !== profileId) }),
+    )
+    return
+  }
+  await invoke('delete_serial_profile', { profileId })
+}
+
+export async function startSerialSession(request: StartSerialSessionRequest): Promise<SessionState> {
+  if (!isTauriRuntime()) {
+    const id = crypto.randomUUID()
+    const title = request.title?.trim() || `${request.portName.toUpperCase()} (${request.baudRate})`
+    const session: SessionState = {
+      id,
+      title,
+      status: 'connected',
+      startedAt: new Date().toISOString(),
+      backend: 'serial',
+    }
+    window.setTimeout(() => {
+      emitBrowserOutput(id, `\r\nTerminalT Serial Preview [${request.portName.toUpperCase()} @ ${request.baudRate}]\r\n> `)
+    }, 30)
+    return session
+  }
+  return invoke<SessionState>('start_serial_session', { request })
+}
+
+export async function detectContainerTargets(): Promise<ContainerDiscoveryResult> {
+  if (!isTauriRuntime()) {
+    return {
+      dockerAvailable: false,
+      dockerError: '浏览器预览模式无法探测本地 Docker',
+      kubernetesAvailable: false,
+      kubernetesError: '浏览器预览模式无法探测本地 kubectl',
+      targets: [],
+    }
+  }
+  return invoke<ContainerDiscoveryResult>('detect_container_targets')
+}
+
+export async function startContainerSession(request: StartContainerSessionRequest): Promise<SessionState> {
+  if (!isTauriRuntime()) {
+    const id = crypto.randomUUID()
+    const title = request.title?.trim() || `${request.runtime}: ${request.targetId}`
+    const session: SessionState = {
+      id,
+      title,
+      status: 'connected',
+      startedAt: new Date().toISOString(),
+      backend: 'localPty',
+    }
+    window.setTimeout(() => {
+      emitBrowserOutput(id, `\r\nTerminalT Container Preview [${title} -> ${request.shell}]\r\n# `)
+    }, 30)
+    return session
+  }
+  return invoke<SessionState>('start_container_session', { request })
+}
+
+export async function detachWorkspaceTab(request: DetachTabRequest): Promise<DetachedWindowInfo> {
+  if (!isTauriRuntime()) {
+    return { label: `detached-preview`, title: request.title, sessionCount: request.sessions.length }
+  }
+  return invoke<DetachedWindowInfo>('detach_workspace_tab', { request })
+}
+
+export async function takeDetachedTabPayload(windowLabel: string): Promise<DetachTabRequest | null> {
+  if (!isTauriRuntime()) return null
+  return invoke<DetachTabRequest | null>('take_detached_tab_payload', { windowLabel })
+}
+
+export async function mergeDetachedTab(request: MergeTabRequest): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke('merge_detached_tab', { request })
+}
+
+export async function listDetachedWindows(): Promise<DetachedWindowInfo[]> {
+  if (!isTauriRuntime()) return []
+  return invoke<DetachedWindowInfo[]>('list_detached_windows')
+}
+
+export async function toggleFullscreen(windowLabel?: string): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    if (!document.fullscreenElement) {
+      await document.documentElement.requestFullscreen?.().catch(() => undefined)
+      return true
+    }
+    await document.exitFullscreen?.().catch(() => undefined)
+    return false
+  }
+  return invoke<boolean>('toggle_fullscreen', { windowLabel: windowLabel ?? null })
+}
+
+export async function getFullscreen(windowLabel?: string): Promise<boolean> {
+  if (!isTauriRuntime()) return Boolean(document.fullscreenElement)
+  return invoke<boolean>('get_fullscreen', { windowLabel: windowLabel ?? null })
+}
+
+export async function listenToWorkspaceMergeTab(handler: (payload: MergeTabRequest) => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => undefined
+  return listen<MergeTabRequest>('workspace-merge-tab', (event) => handler(event.payload))
+}
+
+export async function listenToTrayAction(handler: (payload: TrayActionPayload) => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => undefined
+  return listen<TrayActionPayload>('tray-action', (event) => handler(event.payload))
+}
+
 export function normalizeCommandError(error: unknown): AppCommandError {
   if (typeof error === 'object' && error !== null && 'code' in error && 'message' in error) {
     const candidate = error as Partial<AppCommandError>
+    const code = String(candidate.code)
     return {
-      code: String(candidate.code),
+      code,
       category: candidate.category ?? 'unknown',
-      message: String(candidate.message),
+      message: localizeErrorMessage(code, String(candidate.message)),
       technicalDetails: candidate.technicalDetails,
       retryable: candidate.retryable ?? false,
     }
@@ -1353,7 +1562,7 @@ export function normalizeCommandError(error: unknown): AppCommandError {
   return {
     code: 'APP-UNKNOWN',
     category: 'unknown',
-    message: '操作未能完成',
+    message: getCurrentLocale() === 'en-US' ? 'Operation could not be completed.' : '操作未能完成',
     technicalDetails: error instanceof Error ? error.message : String(error),
     retryable: false,
   }

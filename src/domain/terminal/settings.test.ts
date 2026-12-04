@@ -118,4 +118,28 @@ describe('terminal settings', () => {
     expect(normalized.highlightRules).toHaveLength(1)
     expect(normalized.highlightRules[0].foreground).toBe('#fb7185')
   })
+
+  it('normalizes language and desktop integration settings', () => {
+    expect(normalizeTerminalSettings({
+      language: 'en-US',
+      minimizeToTray: true,
+      globalHotkeyEnabled: true,
+      globalHotkey: 'alt+ctrl+space',
+      quakeModeEnabled: true,
+    })).toMatchObject({
+      language: 'en-US',
+      minimizeToTray: true,
+      globalHotkeyEnabled: true,
+      globalHotkey: 'Ctrl+Alt+Space',
+      quakeModeEnabled: true,
+    })
+
+    expect(normalizeTerminalSettings({
+      language: 'invalid',
+      globalHotkey: 'Ctrl+W',
+    })).toMatchObject({
+      language: 'zh-CN',
+      globalHotkey: 'Ctrl+Alt+T',
+    })
+  })
 })

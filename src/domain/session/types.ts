@@ -1,4 +1,4 @@
-export type SessionBackendKind = 'ssh' | 'localPty'
+export type SessionBackendKind = 'ssh' | 'localPty' | 'serial'
 
 export type SessionStatus =
   | 'connecting'
@@ -25,6 +25,10 @@ export interface SessionState {
 
 export function isLocalSession(session?: Pick<SessionState, 'backend'>): boolean {
   return session?.backend === 'localPty'
+}
+
+export function isSerialSession(session?: Pick<SessionState, 'backend'>): boolean {
+  return session?.backend === 'serial'
 }
 
 export interface SessionOutputPayload {

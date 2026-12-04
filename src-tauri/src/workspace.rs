@@ -36,6 +36,8 @@ pub struct RestorableSessionRef {
     connection_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    serial_profile_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<String>,
     #[serde(default)]
@@ -277,11 +279,19 @@ fn validate_node<'a>(
                             .as_deref()
                             .is_some_and(|value| !value.trim().is_empty())
                             && reference.local_profile_id.is_none()
+                            && reference.serial_profile_id.is_none()
                     }
                     SessionBackendKind::LocalPty => {
                         reference.local_profile_id.as_deref().is_some_and(|value| {
                             !value.trim().is_empty() && value.chars().count() <= 128
                         }) && reference.connection_id.is_none()
+                            && reference.serial_profile_id.is_none()
+                    }
+                    SessionBackendKind::Serial => {
+                        reference.serial_profile_id.as_deref().is_some_and(|value| {
+                            !value.trim().is_empty() && value.chars().count() <= 128
+                        }) && reference.connection_id.is_none()
+                            && reference.local_profile_id.is_none()
                     }
                 };
                 if !valid_identity
@@ -447,6 +457,58 @@ mod tests {
         .unwrap();
         assert_eq!(
             store.save(&invalid_local).unwrap_err().code,
+            "WORKSPACE-SCHEMA-INVALID"
+        );
+    }
+
+    #[test]
+    fn validates_serial_workspace_ref_and_rejects_mixed_ids() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = WorkspaceStore::new(directory.path().join("workspace.json"));
+        let valid_serial: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 2,
+            "activeTabId": "tab-1",
+            "tabs": [{
+                "id": "tab-1",
+                "title": "COM3",
+                "activePaneId": "pane-1",
+                "root": {
+                    "type": "leaf",
+                    "id": "pane-1",
+                    "sessionRef": {
+                        "backendType": "serial",
+                        "serialProfileId": "serial-profile-1",
+                        "title": "COM3 @ 115200"
+                    }
+                }
+            }],
+            "recentlyClosed": []
+        }))
+        .unwrap();
+        store.save(&valid_serial).unwrap();
+        assert_eq!(store.load().unwrap().snapshot.tabs.len(), 1);
+
+        let invalid_serial: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 2,
+            "tabs": [{
+                "id": "tab-1",
+                "title": "BadSerial",
+                "activePaneId": "pane-1",
+                "root": {
+                    "type": "leaf",
+                    "id": "pane-1",
+                    "sessionRef": {
+                        "backendType": "serial",
+                        "serialProfileId": "serial-profile-1",
+                        "connectionId": "conn-1"
+                    }
+                }
+            }],
+            "recentlyClosed": []
+        }))
+        .unwrap();
+        assert_eq!(
+            store.save(&invalid_serial).unwrap_err().code,
             "WORKSPACE-SCHEMA-INVALID"
         );
     }

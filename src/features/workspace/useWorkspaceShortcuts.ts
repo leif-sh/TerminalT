@@ -16,6 +16,8 @@ interface WorkspaceShortcutOptions {
   onMovePane: (offset: -1 | 1) => void
   onToggleSftp: () => void
   onToggleOperations: () => void
+  onToggleZoomPane?: () => void
+  onToggleFullscreen?: () => void
 }
 
 export function useWorkspaceShortcuts(options: WorkspaceShortcutOptions): void {
@@ -25,6 +27,11 @@ export function useWorkspaceShortcuts(options: WorkspaceShortcutOptions): void {
       const target = event.target as HTMLElement | null
       const insideTerminal = Boolean(target?.closest('.xterm'))
       if (target?.matches('input, select, textarea') && !insideTerminal) return
+      if (event.key === 'F11' && !event.ctrlKey && !event.altKey && !event.metaKey) {
+        event.preventDefault()
+        options.onToggleFullscreen?.()
+        return
+      }
       if (!event.ctrlKey && !event.altKey) return
       if (event.metaKey) return
 
@@ -86,6 +93,16 @@ export function useWorkspaceShortcuts(options: WorkspaceShortcutOptions): void {
       if (matchesShortcut(event, options.shortcuts.toggleOperations)) {
         event.preventDefault()
         options.onToggleOperations()
+        return
+      }
+      if (matchesShortcut(event, options.shortcuts.toggleZoomPane)) {
+        event.preventDefault()
+        options.onToggleZoomPane?.()
+        return
+      }
+      if (matchesShortcut(event, options.shortcuts.toggleFullscreen)) {
+        event.preventDefault()
+        options.onToggleFullscreen?.()
         return
       }
       const tabNumber = Number(event.key)

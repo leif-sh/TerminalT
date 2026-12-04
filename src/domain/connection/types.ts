@@ -23,6 +23,8 @@ export interface AgentIdentityInfo {
   fingerprintSha256: string
   algorithm: string
   comment: string
+  isCertificate?: boolean
+  isHardwareKey?: boolean
 }
 
 export type ProxyType = 'http' | 'socks5'
@@ -42,6 +44,7 @@ export interface IdentityProfile {
   authType: AuthType
   credentialRef?: string
   privateKeyPath?: string
+  certificatePath?: string
   agentKeyFingerprint?: string
   note?: string
   createdAt: string
@@ -56,6 +59,7 @@ export interface SaveIdentityRequest {
   secret?: string
   rememberCredential: boolean
   privateKeyPath?: string
+  certificatePath?: string
   agentKeyFingerprint?: string
   note?: string
 }
@@ -184,6 +188,7 @@ export interface ConnectionDraft {
   authType: AuthType
   password: string
   privateKeyPath: string
+  certificatePath: string
   privateKeyPassphrase: string
   agentKeyFingerprint: string
   identityId?: string
@@ -219,6 +224,7 @@ export interface ConnectionRequest extends TerminalSize {
   authType: AuthType
   password: string
   privateKeyPath: string
+  certificatePath?: string
   privateKeyPassphrase: string
   agentKeyFingerprint?: string
   timeoutSeconds: number
@@ -251,6 +257,7 @@ export interface ConnectionProfile {
   authType: AuthType
   credentialRef?: string
   privateKeyPath?: string
+  certificatePath?: string
   agentKeyFingerprint?: string
   identityId?: string
   proxy?: ProxyProfile
@@ -316,6 +323,7 @@ export interface SaveConnectionRequest {
   secret?: string
   rememberCredential: boolean
   privateKeyPath?: string
+  certificatePath?: string
   agentKeyFingerprint?: string
   identityId?: string
   proxy?: ProxyRequest & { rememberCredential: boolean }
@@ -390,6 +398,7 @@ export const initialConnectionDraft: ConnectionDraft = {
   authType: 'password',
   password: '',
   privateKeyPath: '',
+  certificatePath: '',
   privateKeyPassphrase: '',
   agentKeyFingerprint: '',
   identityId: undefined,
@@ -467,6 +476,7 @@ export function toConnectionRequest(
     authType: draft.authType,
     password: draft.password,
     privateKeyPath: draft.privateKeyPath,
+    certificatePath: draft.authType === 'privateKey' ? draft.certificatePath.trim() || undefined : undefined,
     privateKeyPassphrase: draft.privateKeyPassphrase,
     agentKeyFingerprint: draft.authType === 'agent' ? draft.agentKeyFingerprint || undefined : undefined,
     timeoutSeconds: draft.timeoutSeconds,
@@ -502,6 +512,7 @@ export function draftFromProfile(profile: ConnectionProfile): ConnectionDraft {
     username: profile.username,
     authType: profile.authType,
     privateKeyPath: profile.privateKeyPath ?? '',
+    certificatePath: profile.certificatePath ?? '',
     agentKeyFingerprint: profile.agentKeyFingerprint ?? '',
     identityId: profile.identityId,
     groupId: profile.groupId,
@@ -546,6 +557,7 @@ export function toSaveConnectionRequest(draft: ConnectionDraft): SaveConnectionR
           : undefined,
     rememberCredential: !usesIdentity && ['password', 'privateKey'].includes(draft.authType) && draft.rememberCredential,
     privateKeyPath: !usesIdentity && draft.authType === 'privateKey' ? draft.privateKeyPath : undefined,
+    certificatePath: !usesIdentity && draft.authType === 'privateKey' ? draft.certificatePath.trim() || undefined : undefined,
     agentKeyFingerprint: !usesIdentity && draft.authType === 'agent' ? draft.agentKeyFingerprint || undefined : undefined,
     identityId: draft.identityId || undefined,
     proxy: draft.proxyEnabled ? {
@@ -579,6 +591,7 @@ export function toReconnectDraft(source: ConnectionDraft | ConnectionRequest): C
   return {
     ...initialConnectionDraft,
     ...source,
+    certificatePath: source.certificatePath ?? '',
     startupCommand: source.startupCommand ?? '',
     termType: source.termType ?? 'xterm-256color',
     sendEnv: source.sendEnv ?? [],

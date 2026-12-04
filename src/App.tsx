@@ -13,6 +13,8 @@ import { ConnectionDialog } from './features/connections/ConnectionDialog'
 import { IdentityManagerModal } from './features/connections/IdentityManagerModal'
 import { SshConfigImportModal } from './features/connections/SshConfigImportModal'
 import { SshKeyManagerModal } from './features/connections/SshKeyManagerModal'
+import { SerialConnectModal } from './features/serial/SerialConnectModal'
+import { ContainerQuickModal } from './features/containers/ContainerQuickModal'
 import { TunnelsView } from './features/tunnels/TunnelsView'
 import { UpdateSettings, UpdateStartupCheck } from './features/updates/UpdateSettings'
 import { LocalProfilesSettings } from './features/local/LocalProfilesSettings'
@@ -23,21 +25,29 @@ import { formatShellKindBadge, resolveDefaultLocalTarget, type DetectedLocalShel
 import { renderQuickCommand, type QuickCommandSnapshot } from './domain/operations/types'
 import {
   clearDiagnostics, clearHostKeys, clearRecentTargets, copyConnectionProfile, deleteConnectionGroup, deleteConnectionProfile,
-  deleteConnectionsBatch, deleteHostKey, detectLocalShells, diagnosticsPath, exportConnectionAssets, exportDiagnostics, healthCheck, importConnectionAssets,
-  inspectSavedSshHostKey, listConnectionAssets, listHostKeys, listLocalProfiles, loadQuickCommands, loadSettings, moveConnectionsToGroup, normalizeCommandError, recordRecentTarget,
-  saveConnectionGroup, saveConnectionProfile, saveSettings, toggleConnectionFavorite, type HealthResponse,
+  deleteConnectionsBatch, deleteHostKey, detectLocalShells, detachWorkspaceTab, diagnosticsPath, exportConnectionAssets, exportDiagnostics, getFullscreen, healthCheck, importConnectionAssets,
+  inspectSavedSshHostKey, listConnectionAssets, listHostKeys, listLocalProfiles, listenToTrayAction, listenToWorkspaceMergeTab, loadQuickCommands, loadSettings, mergeDetachedTab, moveConnectionsToGroup, normalizeCommandError, recordRecentTarget,
+  saveConnectionGroup, saveConnectionProfile, saveSettings, takeDetachedTabPayload, toggleConnectionFavorite, toggleFullscreen, type DetachedSessionTransfer, type HealthResponse,
   saveWindowState, writeSession,
 } from './lib/ipc'
-import { t } from './lib/i18n'
+import { setLocale, t, useI18n, type AppLocale } from './lib/i18n'
 import { validateHighlightRule } from './domain/terminal/highlights'
 import { normalizeCustomTheme, normalizeTerminalSettings, resolveTerminalTheme, terminalThemeOptions, type CustomTerminalTheme, type TerminalHighlightRule, type TerminalSettings } from './domain/terminal/settings'
-import { defaultShortcutBindings, formatKeyboardEventToShortcut, SHORTCUT_ACTION_META, validateShortcutBindings, type ShortcutAction, type ShortcutBindings } from './domain/terminal/shortcuts'
-import type { RestorableSessionRef } from './domain/workspace/types'
+import { defaultShortcutBindings, formatKeyboardEventToShortcut, getShortcutActionMeta, normalizeShortcut, RESERVED_SHELL_SHORTCUTS, validateShortcutBindings, type ShortcutAction, type ShortcutBindings } from './domain/terminal/shortcuts'
+import type { RestorableSessionRef, WorkspaceTab } from './domain/workspace/types'
 import { leafNodes } from './domain/workspace/types'
 
 type View = 'connections' | 'tunnels' | 'settings'
 
+function readDetachedWindowLabel(): string | undefined {
+  const param = new URLSearchParams(window.location.search).get('window')
+  return param && param.startsWith('detached-') ? param : undefined
+}
+
 function App() {
+  const detachedWindowLabel = useMemo(readDetachedWindowLabel, [])
+  const isDetachedWindow = Boolean(detachedWindowLabel)
+  const { locale, t: tr } = useI18n()
   const dialog = useDialog()
   const [view, setView] = useState<View>('connections')
   const [health, setHealth] = useState<HealthResponse | null>(null)
@@ -56,9 +66,13 @@ function App() {
   const [identityModalOpen, setIdentityModalOpen] = useState(false)
   const [sshKeyModalOpen, setSshKeyModalOpen] = useState(false)
   const [sshConfigImportOpen, setSshConfigImportOpen] = useState(false)
+  const [serialModalOpen, setSerialModalOpen] = useState(false)
+  const [containerModalOpen, setContainerModalOpen] = useState(false)
   const [operationsOpen, setOperationsOpen] = useState(false)
   const [castPlayerState, setCastPlayerState] = useState<{ open: boolean; path?: string }>({ open: false })
   const [sftpToggleSignal, setSftpToggleSignal] = useState(0)
+  const [zoomToggleSignal, setZoomToggleSignal] = useState(0)
+  const [fullscreen, setFullscreen] = useState(false)
   const [quickCommands, setQuickCommands] = useState<QuickCommandSnapshot>({ schemaVersion: 1, groups: [], commands: [] })
   const [detectedLocalShells, setDetectedLocalShells] = useState<DetectedLocalShell[]>([])
   const [localProfiles, setLocalProfiles] = useState<LocalProfileSnapshot>({ schemaVersion: 1, profiles: [] })
@@ -69,13 +83,17 @@ function App() {
     startSession,
     startSavedSession,
     startLocalSession,
+    startSerialSession,
+    startContainerSession,
     restartLocalSession,
     reconnectSession,
     reconnectSavedSession,
     closeSession,
     cancelAutoReconnect,
+    adoptDetachedSessions,
+    releaseSessionLocally,
   } = useSessionController(terminalSettings)
-  const workspace = useWorkspaceController()
+  const workspace = useWorkspaceController({ detachedMode: isDetachedWindow })
   const workspaceRef = useRef(workspace)
   workspaceRef.current = workspace
   const immersiveWorkspace = view === 'connections'
@@ -126,6 +144,65 @@ function App() {
   }, [])
 
   useEffect(() => {
+    setLocale(terminalSettings.language)
+  }, [terminalSettings.language])
+
+  useEffect(() => {
+    if (!detachedWindowLabel) return
+    let disposed = false
+    void takeDetachedTabPayload(detachedWindowLabel).then((payload) => {
+      if (disposed || !payload) return
+      const tab = payload.tabJson as WorkspaceTab
+      adoptDetachedSessions(payload.sessions)
+      const sessionsByPane: Record<string, string> = {}
+      for (const item of payload.sessions) {
+        sessionsByPane[item.paneId] = item.sessionId
+      }
+      workspaceRef.current.adoptTab(tab, sessionsByPane)
+    }).catch(() => undefined)
+    return () => { disposed = true }
+  }, [adoptDetachedSessions, detachedWindowLabel])
+
+  useEffect(() => {
+    if (isDetachedWindow) return
+    let disposed = false
+    let unlistenMerge: (() => void) | undefined
+    let unlistenTray: (() => void) | undefined
+    void listenToWorkspaceMergeTab((payload) => {
+      if (disposed) return
+      const tab = payload.tabJson as WorkspaceTab
+      adoptDetachedSessions(payload.sessions)
+      const sessionsByPane: Record<string, string> = {}
+      for (const item of payload.sessions) {
+        sessionsByPane[item.paneId] = item.sessionId
+      }
+      setView('connections')
+      workspaceRef.current.adoptTab(tab, sessionsByPane)
+    }).then((cleanup) => { if (disposed) cleanup(); else unlistenMerge = cleanup })
+    void listenToTrayAction((payload) => {
+      if (disposed) return
+      if (payload.kind === 'open-local') {
+        void startLocalSession({ columns: 100, rows: 30 }).then((session) => {
+          setView('connections')
+          workspaceRef.current.attachSession(session)
+        }).catch(() => undefined)
+      } else if (payload.kind === 'open-connection' && payload.targetId) {
+        void listConnectionAssets().then((snapshot) => {
+          const found = snapshot.connections.find((c) => c.id === payload.targetId)
+          if (!found) return
+          setView('connections')
+          setQuickSource(undefined)
+          setDialogDraft(draftFromProfile(found))
+          setAutoConnectSaved(true)
+          setConnectionDialogOpen(true)
+        }).catch(() => undefined)
+      }
+    }).then((cleanup) => { if (disposed) cleanup(); else unlistenTray = cleanup })
+    return () => { disposed = true; unlistenMerge?.(); unlistenTray?.() }
+  }, [adoptDetachedSessions, isDetachedWindow, startLocalSession])
+
+  useEffect(() => {
+    if (isDetachedWindow) return
     if (!('__TAURI_INTERNALS__' in window)) return
     let disposed = false
     let timer: number | undefined
@@ -143,7 +220,7 @@ function App() {
       if (disposed) listeners.forEach((dispose) => dispose()); else unlisteners.push(...listeners)
     })
     return () => { disposed = true; window.clearTimeout(timer); unlisteners.forEach((dispose) => dispose()) }
-  }, [])
+  }, [isDetachedWindow])
 
   const refreshDetectedShells = useCallback(async () => {
     try {
@@ -168,12 +245,94 @@ function App() {
     }
   }, [commandPaletteOpen])
 
-  const updateSettings = async (next: TerminalSettings) => {
+  useEffect(() => {
+    void getFullscreen(detachedWindowLabel).then(setFullscreen).catch(() => undefined)
+  }, [detachedWindowLabel])
+
+  const updateSettings = useCallback(async (next: TerminalSettings) => {
     const previous = terminalSettings
     setTerminalSettings(next)
+    setLocale(next.language)
     try { await saveSettings(next); setSettingsError(undefined) }
-    catch (cause) { setTerminalSettings(previous); setSettingsError(normalizeCommandError(cause).message) }
-  }
+    catch (cause) { setTerminalSettings(previous); setLocale(previous.language); setSettingsError(normalizeCommandError(cause).message) }
+  }, [terminalSettings])
+
+  const handleToggleFullscreen = useCallback(() => {
+    void toggleFullscreen(detachedWindowLabel)
+      .then(setFullscreen)
+      .catch((cause) => {
+        void dialog.alert({ title: tr('fullscreenMode'), message: normalizeCommandError(cause).message })
+      })
+  }, [detachedWindowLabel, dialog, tr])
+
+  const openSerialSession = useCallback(async (request: Parameters<typeof startSerialSession>[0]) => {
+    const session = await startSerialSession(request)
+    const reference: RestorableSessionRef | undefined = request.profileId
+      ? {
+          backendType: 'serial',
+          serialProfileId: request.profileId,
+          title: session.title,
+          reconnect: { enabled: false, maxAttempts: 3, baseDelaySeconds: 2 },
+        }
+      : undefined
+    setView('connections')
+    workspace.attachSession(session, reference)
+  }, [startSerialSession, workspace])
+
+  const openContainerSession = useCallback(async (request: Parameters<typeof startContainerSession>[0]) => {
+    const session = await startContainerSession(request)
+    setView('connections')
+    workspace.attachSession(session)
+  }, [startContainerSession, workspace])
+
+  const buildDetachedTransfers = useCallback((tab: WorkspaceTab): DetachedSessionTransfer[] => {
+    const transfers: DetachedSessionTransfer[] = []
+    for (const leaf of leafNodes(tab.root)) {
+      const sid = workspace.runtime.sessionsByPane[leaf.id]
+      const session = sessions.find((s) => s.id === sid)
+      if (!session) continue
+      transfers.push({
+        paneId: leaf.id,
+        sessionId: session.id,
+        title: session.title,
+        backend: session.backend ?? 'ssh',
+        status: session.status,
+        startedAt: session.startedAt,
+        reconnectSourceJson: session.reconnectSource,
+      })
+    }
+    return transfers
+  }, [sessions, workspace.runtime.sessionsByPane])
+
+  const handleDetachTab = useCallback(async (tabId: string) => {
+    if (isDetachedWindow) return
+    const tab = workspace.snapshot.tabs.find((candidate) => candidate.id === tabId)
+    if (!tab) return
+    const transfers = buildDetachedTransfers(tab)
+    try {
+      await detachWorkspaceTab({ tabJson: tab, title: tab.title, sessions: transfers })
+      const removedIds = workspace.removeTabWithoutClosing(tabId)
+      removedIds.forEach((sid) => releaseSessionLocally(sid))
+    } catch (cause) {
+      void dialog.alert({ title: tr('detachTab'), message: normalizeCommandError(cause).message })
+    }
+  }, [buildDetachedTransfers, dialog, isDetachedWindow, releaseSessionLocally, tr, workspace])
+
+  const handleMergeToMain = useCallback(async () => {
+    if (!detachedWindowLabel || !workspace.activeTab) return
+    const tab = workspace.activeTab
+    const transfers = buildDetachedTransfers(tab)
+    try {
+      await mergeDetachedTab({
+        windowLabel: detachedWindowLabel,
+        tabJson: tab,
+        sessions: transfers,
+      })
+      transfers.forEach((item) => releaseSessionLocally(item.sessionId))
+    } catch (cause) {
+      void dialog.alert({ title: tr('mergeToMain'), message: normalizeCommandError(cause).message })
+    }
+  }, [buildDetachedTransfers, detachedWindowLabel, dialog, releaseSessionLocally, tr, workspace.activeTab])
 
   const openLocalSession = useCallback(async (profileId?: string, title?: string) => {
     try {
@@ -254,7 +413,7 @@ function App() {
 
   useWorkspaceShortcuts({
     enabled: view === 'connections',
-    dialogOpen: connectionDialogOpen || commandPaletteOpen || identityModalOpen || sshKeyModalOpen || sshConfigImportOpen,
+    dialogOpen: connectionDialogOpen || commandPaletteOpen || identityModalOpen || sshKeyModalOpen || sshConfigImportOpen || serialModalOpen || containerModalOpen,
     tabCount: workspace.snapshot.tabs.length,
     shortcuts: terminalSettings.shortcuts,
     terminalPriorityShortcuts: terminalSettings.terminalPriorityShortcuts,
@@ -277,6 +436,8 @@ function App() {
     },
     onToggleSftp: () => setSftpToggleSignal((value) => value + 1),
     onToggleOperations: () => setOperationsOpen((value) => !value),
+    onToggleZoomPane: () => setZoomToggleSignal((value) => value + 1),
+    onToggleFullscreen: handleToggleFullscreen,
   })
 
   const activeWorkspaceSessionId = workspace.activeTab ? workspace.runtime.sessionsByPane[workspace.activeTab.activePaneId] : undefined
@@ -435,10 +596,61 @@ function App() {
       {
         id: 'action:toggle-ops',
         kind: 'action',
-        title: '切换运维工具面板',
+        title: tr('operationsPanel'),
         shortcut: terminalSettings.shortcuts.toggleOperations,
         keywords: 'operations quick commands monitor batch exec',
         run: () => { setView('connections'); setOperationsOpen((value) => !value) },
+      },
+      {
+        id: 'action:toggle-zoom-pane',
+        kind: 'action',
+        title: tr('zoomPane'),
+        shortcut: terminalSettings.shortcuts.toggleZoomPane,
+        keywords: 'zoom pane maximize restore focus',
+        run: () => { setView('connections'); setZoomToggleSignal((value) => value + 1) },
+      },
+      {
+        id: 'action:toggle-fullscreen',
+        kind: 'action',
+        title: fullscreen ? tr('exitFullscreenMode') : tr('fullscreenMode'),
+        shortcut: terminalSettings.shortcuts.toggleFullscreen,
+        keywords: 'fullscreen focus mode f11',
+        run: () => { handleToggleFullscreen() },
+      },
+      {
+        id: 'action:open-serial',
+        kind: 'action',
+        title: tr('openSerialConsole'),
+        subtitle: 'COM / Serial / Baud Rate',
+        keywords: 'serial com uart baud rate console',
+        run: () => { setChromeDrawerOpen(false); setSerialModalOpen(true) },
+      },
+      {
+        id: 'action:open-container',
+        kind: 'action',
+        title: tr('openContainerShell'),
+        subtitle: 'Docker / Kubernetes Pod Exec',
+        keywords: 'docker kubernetes k8s pod container exec shell',
+        run: () => { setChromeDrawerOpen(false); setContainerModalOpen(true) },
+      },
+      ...(!isDetachedWindow && workspace.activeTab ? [{
+        id: 'action:detach-tab',
+        kind: 'action' as const,
+        title: tr('detachTab'),
+        subtitle: workspace.activeTab.title,
+        keywords: 'detach window multi-window popout',
+        run: () => { if (workspace.activeTab) void handleDetachTab(workspace.activeTab.id) },
+      }] : []),
+      {
+        id: 'action:switch-language',
+        kind: 'action',
+        title: locale === 'zh-CN' ? 'Switch UI Language to English' : '切换界面语言为简体中文',
+        subtitle: locale === 'zh-CN' ? 'en-US' : 'zh-CN',
+        keywords: 'language i18n english chinese locale',
+        run: () => {
+          const nextLocale: AppLocale = locale === 'zh-CN' ? 'en-US' : 'zh-CN'
+          void updateSettings(normalizeTerminalSettings({ ...terminalSettings, language: nextLocale }))
+        },
       },
       {
         id: 'action:open-cast-player',
@@ -478,7 +690,7 @@ function App() {
       },
     )
     return items
-  }, [activeWorkspaceSession, assets?.connections, detectedLocalShells, localProfiles, openLocalSession, quickCommands.commands, splitWorkspace, terminalSettings.connectionTimeoutSeconds, terminalSettings.shortcuts, workspace])
+  }, [activeWorkspaceSession, assets?.connections, detectedLocalShells, fullscreen, handleDetachTab, handleToggleFullscreen, isDetachedWindow, localProfiles, locale, openLocalSession, quickCommands.commands, splitWorkspace, terminalSettings, tr, updateSettings, workspace])
 
   const reconnectTarget = sessions.find((session) => session.id === reconnectSessionId)
   const closeConnectionDialog = () => {
@@ -494,7 +706,14 @@ function App() {
     if (session.reconnectSource.kind === 'local') {
       void restartLocalSession(sessionId, session.reconnectSource.request).catch((cause) => {
         const cmdErr = normalizeCommandError(cause)
-        void dialog.alert({ title: '无法重启本地终端', message: `${cmdErr.message} (${cmdErr.code})` })
+        void dialog.alert({ title: t('cannotRestartLocalTerminal'), message: `${cmdErr.message} (${cmdErr.code})` })
+      })
+      return
+    }
+    if (session.reconnectSource.kind === 'serial') {
+      void openSerialSession(session.reconnectSource.request).catch((cause) => {
+        const cmdErr = normalizeCommandError(cause)
+        void dialog.alert({ title: t('serialConsole'), message: `${cmdErr.message} (${cmdErr.code})` })
       })
       return
     }
@@ -568,8 +787,70 @@ function App() {
     }
   }
 
+  if (isDetachedWindow) {
+    return (
+      <main className={`app-shell detached-shell${fullscreen ? ' fullscreen-focus' : ''}`}>
+        <section className="application-area detached-area">
+          <WorkspaceView
+            tabs={workspace.snapshot.tabs}
+            activeTabId={workspace.snapshot.activeTabId}
+            sessionsByPane={workspace.runtime.sessionsByPane}
+            sessions={sessions}
+            assets={assets}
+            detectedLocalShells={detectedLocalShells}
+            localProfiles={localProfiles}
+            recentlyClosedCount={0}
+            settings={terminalSettings}
+            error={error ?? workspace.error}
+            warning={workspace.warning}
+            operationsOpen={operationsOpen}
+            sftpToggleSignal={sftpToggleSignal}
+            zoomToggleSignal={zoomToggleSignal}
+            fullscreen={fullscreen}
+            onToggleFullscreen={handleToggleFullscreen}
+            isDetachedWindow
+            onMergeToMain={() => { void handleMergeToMain() }}
+            onToggleOperations={() => setOperationsOpen((value) => !value)}
+            onCloseOperations={() => setOperationsOpen(false)}
+            onOpenCastPlayer={(path) => setCastPlayerState({ open: true, path })}
+            onQuickCommandsChanged={setQuickCommands}
+            onNewConnection={() => { setQuickSource(undefined); setDialogDraft({ ...initialConnectionDraft, timeoutSeconds: terminalSettings.connectionTimeoutSeconds }); setConnectionDialogOpen(true) }}
+            onStartLocalSession={(profileId, title) => { void openLocalSession(profileId, title) }}
+            onActivateTab={workspace.activateTab}
+            onActivatePane={workspace.activatePane}
+            onSplit={splitWorkspace}
+            onClosePane={(tabId, paneId) => { void requestClosePane(tabId, paneId) }}
+            onCloseTab={(tabId) => { void requestCloseTab(tabId) }}
+            onResizeSplit={workspace.resizeSplit}
+            onSwapPanes={workspace.swapPanes}
+            onReorderTab={workspace.reorderTab}
+            onRestorePane={() => undefined}
+            onDuplicateConnection={() => undefined}
+            onRestoreRecentlyClosed={() => undefined}
+            onApplyTemplate={workspace.applyPaneTemplate}
+            onReconnectSession={openReconnect}
+            onCancelAutoReconnect={cancelAutoReconnect}
+            onOpenNavigation={() => undefined}
+          />
+        </section>
+        <CommandPalette
+          open={commandPaletteOpen}
+          items={paletteItems}
+          shortcutHint={terminalSettings.shortcuts.commandPalette}
+          onClose={() => setCommandPaletteOpen(false)}
+        />
+        <CastPlayerModal
+          open={castPlayerState.open}
+          initialPath={castPlayerState.path}
+          settings={terminalSettings}
+          onClose={() => setCastPlayerState({ open: false })}
+        />
+      </main>
+    )
+  }
+
   return (
-    <main className={`app-shell${immersiveWorkspace ? ' immersive-workspace' : ''}${chromeDrawerOpen ? ' chrome-drawer-open' : ''}`}>
+    <main className={`app-shell${immersiveWorkspace ? ' immersive-workspace' : ''}${chromeDrawerOpen ? ' chrome-drawer-open' : ''}${fullscreen ? ' fullscreen-focus' : ''}`}>
       {immersiveWorkspace && chromeDrawerOpen && <button className="chrome-drawer-backdrop" type="button" aria-label="关闭导航菜单" onClick={() => setChromeDrawerOpen(false)} />}
       <nav className="primary-nav" aria-label="主导航">
         <div className="brand" aria-label={t('appName')}>
@@ -594,7 +875,7 @@ function App() {
             aria-current={view === 'tunnels' ? 'page' : undefined}
           >
             <Icon name="tunnel" />
-            隧道
+            {tr('tunnels')}
           </button>
           <button
             className={view === 'settings' ? 'nav-item active' : 'nav-item'}
@@ -656,6 +937,8 @@ function App() {
               onOpenIdentities={() => setIdentityModalOpen(true)}
               onOpenSshKeys={() => setSshKeyModalOpen(true)}
               onOpenSshConfigImport={() => setSshConfigImportOpen(true)}
+              onOpenSerialModal={() => setSerialModalOpen(true)}
+              onOpenContainerModal={() => setContainerModalOpen(true)}
             />
             <WorkspaceView
               tabs={workspace.snapshot.tabs}
@@ -671,6 +954,12 @@ function App() {
               warning={workspace.warning}
               operationsOpen={operationsOpen}
               sftpToggleSignal={sftpToggleSignal}
+              zoomToggleSignal={zoomToggleSignal}
+              fullscreen={fullscreen}
+              onToggleFullscreen={handleToggleFullscreen}
+              onDetachTab={(tabId) => { void handleDetachTab(tabId) }}
+              onOpenSerialModal={() => setSerialModalOpen(true)}
+              onOpenContainerModal={() => setContainerModalOpen(true)}
               onToggleOperations={() => setOperationsOpen((value) => !value)}
               onCloseOperations={() => setOperationsOpen(false)}
               onOpenCastPlayer={(path) => setCastPlayerState({ open: true, path })}
@@ -683,11 +972,16 @@ function App() {
               onClosePane={(tabId, paneId) => { void requestClosePane(tabId, paneId) }}
               onCloseTab={(tabId) => { void requestCloseTab(tabId) }}
               onResizeSplit={workspace.resizeSplit}
+              onSwapPanes={workspace.swapPanes}
               onReorderTab={workspace.reorderTab}
               onRestorePane={(tabId, paneId, reference) => {
                 workspace.activatePane(tabId, paneId)
                 if (reference.backendType === 'localPty') {
                   void openLocalSession(reference.localProfileId, reference.title)
+                  return
+                }
+                if (reference.backendType === 'serial') {
+                  setSerialModalOpen(true)
                   return
                 }
                 const profile = assets?.connections.find((candidate) => candidate.id === reference.connectionId)
@@ -696,8 +990,12 @@ function App() {
               }}
               onDuplicateConnection={(reference) => {
                 if (reference.backendType === 'localPty') {
-                  workspace.createTab(reference.title ?? '本地终端', reference)
+                  workspace.createTab(reference.title ?? t('localTerminal'), reference)
                   void openLocalSession(reference.localProfileId, reference.title)
+                  return
+                }
+                if (reference.backendType === 'serial') {
+                  setSerialModalOpen(true)
                   return
                 }
                 const profile = assets?.connections.find((candidate) => candidate.id === reference.connectionId)
@@ -834,6 +1132,16 @@ function App() {
         settings={terminalSettings}
         onClose={() => setCastPlayerState({ open: false })}
       />
+      <SerialConnectModal
+        open={serialModalOpen}
+        onClose={() => setSerialModalOpen(false)}
+        onConnect={openSerialSession}
+      />
+      <ContainerQuickModal
+        open={containerModalOpen}
+        onClose={() => setContainerModalOpen(false)}
+        onConnect={openContainerSession}
+      />
     </main>
   )
 }
@@ -864,6 +1172,8 @@ interface ConnectionsPanelProps {
   onOpenIdentities: () => void
   onOpenSshKeys: () => void
   onOpenSshConfigImport: () => void
+  onOpenSerialModal: () => void
+  onOpenContainerModal: () => void
 }
 
 function ConnectionsPanel({
@@ -892,7 +1202,10 @@ function ConnectionsPanel({
   onOpenIdentities,
   onOpenSshKeys,
   onOpenSshConfigImport,
+  onOpenSerialModal,
+  onOpenContainerModal,
 }: ConnectionsPanelProps) {
+  useI18n()
   const dialog = useDialog()
   const [query, setQuery] = useState('')
   const [quickTarget, setQuickTarget] = useState('')
@@ -1160,10 +1473,12 @@ function ConnectionsPanel({
         </button>
       </label>
 
-      <div className="asset-tools-bar" role="toolbar" aria-label="连接资产工具">
-        <button type="button" onClick={onOpenSshConfigImport}>导入 Config</button>
-        <button type="button" onClick={onOpenIdentities}>凭据模板</button>
-        <button type="button" onClick={onOpenSshKeys}>SSH 密钥</button>
+      <div className="asset-tools-bar" role="toolbar" aria-label={t('connectionCenter')}>
+        <button type="button" onClick={onOpenSshConfigImport}>{t('importSshConfig')}</button>
+        <button type="button" onClick={onOpenIdentities}>{t('credentialTemplates')}</button>
+        <button type="button" onClick={onOpenSshKeys}>{t('sshKeysManager')}</button>
+        <button type="button" onClick={onOpenSerialModal}>{t('serialConsole')}</button>
+        <button type="button" onClick={onOpenContainerModal}>{t('containerShell')}</button>
         <button
           type="button"
           className={batchMode ? 'active' : undefined}
@@ -1171,7 +1486,7 @@ function ConnectionsPanel({
             setBatchMode((current) => !current)
             setSelectedBatchIds(new Set())
           }}
-        >{batchMode ? '退出多选' : '多选'}</button>
+        >{batchMode ? t('exitMultiSelect') : t('multiSelect')}</button>
       </div>
 
       {batchMode && (
@@ -1220,14 +1535,14 @@ function ConnectionsPanel({
         </div>
       )}
 
-      <section className="local-quick-panel" aria-label="本地终端快捷入口">
+      <section className="local-quick-panel" aria-label={t('localTerminal')}>
         <div className="local-quick-head">
-          <span><Icon name="terminal" />本地终端</span>
-          <button type="button" onClick={onManageLocalProfiles}>配置</button>
+          <span><Icon name="terminal" />{t('localTerminal')}</span>
+          <button type="button" onClick={onManageLocalProfiles}>{t('configure')}</button>
         </div>
         <button className="local-default-button" type="button" onClick={() => onOpenLocalSession()}>
-          打开默认本地 Shell
-          <small>{resolveDefaultLocalTarget(detectedLocalShells, localProfiles)?.name ?? '自动探测'}</small>
+          {t('openDefaultLocalShell')}
+          <small>{resolveDefaultLocalTarget(detectedLocalShells, localProfiles)?.name ?? 'Auto'}</small>
         </button>
         {(detectedLocalShells.length > 0 || localProfiles.profiles.length > 0) && (
           <div className="local-quick-chips">
@@ -1264,12 +1579,12 @@ function ConnectionsPanel({
       <div className="prototype-card connection-entry">
         <div className="prototype-icon"><Icon name="connection" /></div>
         <div>
-          <strong>快速连接</strong>
-          <span>输入 user@host 或 user@host:port，不保存连接配置。</span>
+          <strong>{t('quickConnect')}</strong>
+          <span>{t('quickConnectHint')}</span>
         </div>
-        <input className="quick-target" value={quickTarget} onChange={(event) => setQuickTarget(event.target.value)} placeholder="user@host:22" aria-label="快速连接目标" />
+        <input className="quick-target" value={quickTarget} onChange={(event) => setQuickTarget(event.target.value)} placeholder="user@host:22" aria-label={t('quickConnect')} />
         {quickError && <span className="quick-error">{quickError}</span>}
-        <button type="button" onClick={openQuick}>继续</button>
+        <button type="button" onClick={openQuick}>{t('continueAction')}</button>
       </div>
     </aside>
   )
@@ -1278,6 +1593,7 @@ function ConnectionsPanel({
 type SettingsSection = 'general' | 'terminal' | 'local' | 'shortcuts' | 'security' | 'updates' | 'logs'
 
 function SettingsView({ currentVersion, settings, assets, detectedLocalShells, localProfiles, error, requestedSection, onSectionHandled, onChange, onAssetsChanged, onRefreshLocalShells, onLocalProfilesChanged, onOpenLocalSession, onOpenIdentities, onOpenSshKeys, onOpenSshConfigImport }: { currentVersion: string; settings: TerminalSettings; assets?: ConnectionAssetSnapshot; detectedLocalShells: DetectedLocalShell[]; localProfiles: LocalProfileSnapshot; error?: string; requestedSection?: SettingsSection; onSectionHandled?: () => void; onChange: (settings: TerminalSettings) => void; onAssetsChanged: () => Promise<void>; onRefreshLocalShells: () => Promise<void>; onLocalProfilesChanged: (snapshot: LocalProfileSnapshot) => void; onOpenLocalSession: (profileId?: string, title?: string) => void; onOpenIdentities: () => void; onOpenSshKeys: () => void; onOpenSshConfigImport: () => void }) {
+  const { locale } = useI18n()
   const dialog = useDialog()
   const [section, setSection] = useState<SettingsSection>('terminal')
   const [hostKeys, setHostKeys] = useState<Awaited<ReturnType<typeof listHostKeys>>>([])
@@ -1285,6 +1601,11 @@ function SettingsView({ currentVersion, settings, assets, detectedLocalShells, l
   const [logPath, setLogPath] = useState('')
   const [recordingAction, setRecordingAction] = useState<ShortcutAction>()
   const [shortcutError, setShortcutError] = useState<string>()
+  const [globalHotkeyDraft, setGlobalHotkeyDraft] = useState(settings.globalHotkey)
+  const [globalHotkeyError, setGlobalHotkeyError] = useState<string>()
+  useEffect(() => {
+    setGlobalHotkeyDraft(settings.globalHotkey)
+  }, [settings.globalHotkey])
   const [ruleName, setRuleName] = useState('')
   const [rulePattern, setRulePattern] = useState('')
   const [ruleIsRegex, setRuleIsRegex] = useState(true)
@@ -1351,13 +1672,13 @@ function SettingsView({ currentVersion, settings, assets, detectedLocalShells, l
         <header className="panel-header">
           <div><span className="eyebrow">PREFERENCES</span><h1>{t('settings')}</h1></div>
         </header>
-        <button className={section === 'general' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('general')}><Icon name="settings" />通用与连接</button>
+        <button className={section === 'general' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('general')}><Icon name="settings" />{t('generalSettings')}</button>
         <button className={section === 'terminal' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('terminal')}><Icon name="terminal" />{t('terminalSettings')}</button>
-        <button className={section === 'local' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('local')}><Icon name="terminal" />本地终端</button>
-        <button className={section === 'shortcuts' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('shortcuts')}><Icon name="key" />快捷键</button>
-        <button className={section === 'security' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('security')}><Icon name="shield" />安全与数据</button>
-        <button className={section === 'updates' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('updates')}><Icon name="server" />安全更新</button>
-        <button className={section === 'logs' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('logs')}><Icon name="server" />诊断日志</button>
+        <button className={section === 'local' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('local')}><Icon name="terminal" />{t('localSettings')}</button>
+        <button className={section === 'shortcuts' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('shortcuts')}><Icon name="key" />{t('shortcutsSettings')}</button>
+        <button className={section === 'security' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('security')}><Icon name="shield" />{t('securitySettings')}</button>
+        <button className={section === 'updates' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('updates')}><Icon name="server" />{t('updatesSettings')}</button>
+        <button className={section === 'logs' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('logs')}><Icon name="server" />{t('logsSettings')}</button>
       </aside>
       <div className="settings-content">
         {error && <div className="settings-error" role="alert">{error}</div>}
@@ -1497,7 +1818,7 @@ function SettingsView({ currentVersion, settings, assets, detectedLocalShells, l
           <SettingControl label="终端按键优先" hint="焦点位于终端内时，将非 Shift/Alt 控制键优先发送给远端 Shell">
             <input type="checkbox" checked={settings.terminalPriorityShortcuts} onChange={(event) => update('terminalPriorityShortcuts', event.target.checked)} />
           </SettingControl>
-          {SHORTCUT_ACTION_META.map((meta) => {
+          {getShortcutActionMeta(locale).map((meta) => {
             const recording = recordingAction === meta.action
             return (
               <div className="setting-row" key={meta.action}>
@@ -1510,7 +1831,7 @@ function SettingsView({ currentVersion, settings, assets, detectedLocalShells, l
                     className={recording ? 'recording' : undefined}
                     onClick={() => { setShortcutError(undefined); setRecordingAction(recording ? undefined : meta.action) }}
                   >
-                    {recording ? '请按键… (Esc 取消)' : '修改'}
+                    {recording ? (locale === 'en-US' ? 'Press key... (Esc)' : '请按键… (Esc 取消)') : (locale === 'en-US' ? 'Edit' : '修改')}
                   </button>
                 </div>
               </div>
@@ -1521,7 +1842,46 @@ function SettingsView({ currentVersion, settings, assets, detectedLocalShells, l
           <button type="button" onClick={() => { setRecordingAction(undefined); applyShortcuts({ ...defaultShortcutBindings }) }}>恢复默认快捷键</button>
         </div>
         </>}
-        {section === 'general' && <><header><span className="eyebrow">GENERAL</span><h2>通用与连接行为</h2><p>连接参数在新会话和手动重连时生效。</p></header><div className="settings-card">
+        {section === 'general' && <><header><span className="eyebrow">GENERAL</span><h2>{t('generalSettings')}</h2><p>{t('desktopIntegrationDesc')}</p></header><div className="settings-card">
+          <SettingControl label={t('language')} hint={t('languageHint')}>
+            <select
+              aria-label={t('language')}
+              value={settings.language}
+              onChange={(event) => {
+                const nextLocale = event.target.value as AppLocale
+                setLocale(nextLocale)
+                update('language', nextLocale)
+              }}
+            >
+              <option value="zh-CN">{t('simplifiedChinese')}</option>
+              <option value="en-US">{t('englishUS')}</option>
+            </select>
+          </SettingControl>
+          <SettingControl label={t('minimizeToTray')} hint={t('minimizeToTrayHint')}><input type="checkbox" checked={settings.minimizeToTray} onChange={(event) => update('minimizeToTray', event.target.checked)} /></SettingControl>
+          <SettingControl label={t('globalHotkeyEnabled')} hint={t('globalHotkeyEnabledHint')}><input type="checkbox" checked={settings.globalHotkeyEnabled} onChange={(event) => update('globalHotkeyEnabled', event.target.checked)} /></SettingControl>
+          <SettingControl label={t('globalHotkeyLabel')} hint={t('globalHotkeyHint')}>
+            <div className="path-setting">
+              <input
+                type="text"
+                disabled={!settings.globalHotkeyEnabled}
+                value={globalHotkeyDraft}
+                onChange={(event) => setGlobalHotkeyDraft(event.target.value)}
+                onBlur={() => {
+                  const normalized = normalizeShortcut(globalHotkeyDraft)
+                  if (!normalized || RESERVED_SHELL_SHORTCUTS.has(normalized)) {
+                    setGlobalHotkeyError(t('shortcutInvalid'))
+                    setGlobalHotkeyDraft(settings.globalHotkey)
+                    return
+                  }
+                  setGlobalHotkeyError(undefined)
+                  setGlobalHotkeyDraft(normalized)
+                  update('globalHotkey', normalized)
+                }}
+              />
+            </div>
+            {globalHotkeyError && <span className="inline-error">{globalHotkeyError}</span>}
+          </SettingControl>
+          <SettingControl label={t('quakeModeEnabled')} hint={t('quakeModeEnabledHint')}><input type="checkbox" checked={settings.quakeModeEnabled} onChange={(event) => update('quakeModeEnabled', event.target.checked)} /></SettingControl>
           <SettingControl label="关闭会话确认" hint="连接中的标签关闭前提示"><input type="checkbox" checked={settings.confirmCloseSession} onChange={(event) => update('confirmCloseSession', event.target.checked)} /></SettingControl>
           <SettingControl label="连接超时" hint="5～60 秒，新会话生效"><input type="number" min="5" max="60" value={settings.connectionTimeoutSeconds} onChange={(event) => update('connectionTimeoutSeconds', Number(event.target.value))} /></SettingControl>
           <SettingControl label="SSH Keepalive" hint="新会话和手动重连时生效"><input type="checkbox" checked={settings.keepaliveEnabled} onChange={(event) => update('keepaliveEnabled', event.target.checked)} /></SettingControl>

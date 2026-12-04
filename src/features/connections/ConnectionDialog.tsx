@@ -334,6 +334,22 @@ export function ConnectionDialog({
     if (typeof path === 'string') update('privateKeyPath', path)
   }
 
+  const selectCertificateFile = async () => {
+    let defaultPath: string | undefined
+    try {
+      defaultPath = await join(await homeDir(), '.ssh')
+    } catch {
+      // Browser preview has no native path API; the native picker still works in Tauri.
+    }
+    const path = await open({
+      multiple: false,
+      directory: false,
+      title: '选择 OpenSSH 用户证书（-cert.pub）',
+      defaultPath,
+    })
+    if (typeof path === 'string') update('certificatePath', path)
+  }
+
   const save = async () => {
     const nextErrors = validateConnectionDraft(draft, true, hasStoredProxyCredential)
     if (!draft.identityId && (draft.authType === 'password' || draft.authType === 'privateKey') && draft.rememberCredential && !hasStoredCredential && !currentSecret(draft)) {
@@ -497,6 +513,12 @@ export function ConnectionDialog({
                       <button type="button" onClick={() => void selectPrivateKey()}><Icon name="folder" />选择</button>
                     </div>
                   </Field>
+                  <Field label="OpenSSH 用户证书（可选）">
+                    <div className="path-input">
+                      <input value={draft.certificatePath} onChange={(event) => update('certificatePath', event.target.value)} placeholder="选择 -cert.pub 证书文件（与私钥配合使用）" />
+                      <button type="button" onClick={() => void selectCertificateFile()}><Icon name="folder" />选择</button>
+                    </div>
+                  </Field>
                   <Field label="私钥口令（可选）" error={errors.privateKeyPassphrase}>
                     <div className="secret-input">
                       <input type={showSecret ? 'text' : 'password'} value={draft.privateKeyPassphrase} onChange={(event) => update('privateKeyPassphrase', event.target.value)} />
@@ -516,11 +538,24 @@ export function ConnectionDialog({
                     <strong>Windows OpenSSH Agent</strong>
                     {agentError ? <span className="agent-error">{agentError}</span> : agentIdentities === undefined ? <span>正在检查 Agent…</span> : agentIdentities.length === 0 ? <span>Agent 已连接，但没有可用公钥。</span> : <span>已发现 {agentIdentities.length} 个可用公钥。</span>}
                     {agentIdentities && agentIdentities.length > 0 && (
-                      <select value={draft.agentKeyFingerprint} onChange={(event) => update('agentKeyFingerprint', event.target.value)} aria-label="首选 SSH Agent 密钥">
-                        <option value="">自动尝试全部密钥</option>
-                        {agentIdentities.map((identity) => <option key={identity.fingerprintSha256} value={identity.fingerprintSha256}>{identity.algorithm} · {identity.comment || identity.fingerprintSha256}</option>)}
-                      </select>
+                      <>
+                        <select value={draft.agentKeyFingerprint} onChange={(event) => update('agentKeyFingerprint', event.target.value)} aria-label="首选 SSH Agent 密钥">
+                          <option value="">自动尝试全部密钥</option>
+                          {agentIdentities.map((identity) => (
+                            <option key={identity.fingerprintSha256} value={identity.fingerprintSha256}>
+                              {identity.isHardwareKey ? '[FIDO2/SK] ' : ''}
+                              {identity.isCertificate ? '[CERT] ' : ''}
+                              {identity.algorithm} · {identity.comment || identity.fingerprintSha256}
+                            </option>
+                          ))}
+                        </select>
+                        <div className="agent-badge-row">
+                          {agentIdentities.some((i) => i.isCertificate) && <span className="agent-badge cert">CERT</span>}
+                          {agentIdentities.some((i) => i.isHardwareKey) && <span className="agent-badge fido2">FIDO2 / U2F</span>}
+                        </div>
+                      </>
                     )}
+                    <span className="agent-fido2-hint">支持 Windows OpenSSH Agent 托管的 FIDO2/U2F 硬件安全密钥（sk-*）及用户证书；签名时请按设备提示触碰确认。</span>
                   </div>
                 </div>
               )}

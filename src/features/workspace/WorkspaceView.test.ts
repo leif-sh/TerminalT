@@ -1,17 +1,37 @@
 import { describe, expect, it } from 'vitest'
-import { newlyAttachedSftpPanes, reconcileSyncBroadcast } from './viewState'
+import { newlyAttachedSftpPanes, reconcileSyncBroadcast, reconcileZoomedPane } from './viewState'
 import type { WorkspaceTab } from '../../domain/workspace/types'
 
 describe('workspace SFTP visibility', () => {
-  it('opens the explorer for new and replaced SSH pane sessions only, never localPty', () => {
+  it('opens the explorer for new and replaced SSH pane sessions only, never localPty or serial', () => {
     const sessions = [
       { id: 'session-1', backend: 'ssh' as const },
       { id: 'session-2', backend: 'ssh' as const },
       { id: 'session-3', backend: 'localPty' as const },
+      { id: 'session-4', backend: 'serial' as const },
     ]
-    expect(newlyAttachedSftpPanes({}, { left: 'session-1', right: 'session-3' }, sessions)).toEqual(['left'])
+    expect(newlyAttachedSftpPanes({}, { left: 'session-1', right: 'session-3', bottom: 'session-4' }, sessions)).toEqual(['left'])
     expect(newlyAttachedSftpPanes({ left: 'session-1' }, { left: 'session-1' }, sessions)).toEqual([])
     expect(newlyAttachedSftpPanes({ left: 'session-1' }, { left: 'session-2', right: 'session-3' }, sessions)).toEqual(['left'])
+  })
+
+  it('reconciles zoomed pane state when pane count drops to 1 or zoomed pane closes', () => {
+    const splitTab: WorkspaceTab = {
+      id: 't1',
+      title: 'Split',
+      activePaneId: 'p1',
+      root: {
+        type: 'split',
+        id: 's1',
+        direction: 'horizontal',
+        ratio: 0.5,
+        children: [{ type: 'leaf', id: 'p1' }, { type: 'leaf', id: 'p2' }],
+      },
+    }
+    expect(reconcileZoomedPane({ t1: 'p1' }, splitTab)).toEqual({ t1: 'p1' })
+    expect(reconcileZoomedPane({ t1: 'missing' }, splitTab)).toEqual({})
+    const singleTab: WorkspaceTab = { id: 't1', title: 'Single', activePaneId: 'p1', root: { type: 'leaf', id: 'p1' } }
+    expect(reconcileZoomedPane({ t1: 'p1' }, singleTab)).toEqual({})
   })
 })
 

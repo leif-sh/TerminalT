@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useReducer, useRef } from 'react'
 import type { SessionState, SessionStatusPayload } from '../../domain/session/types'
 import type { StartLocalSessionRequest } from '../../domain/local/types'
+import type { StartSerialSessionRequest } from '../../domain/serial/types'
+import type { StartContainerSessionRequest } from '../../domain/containers/types'
 import {
   closeSession as closeRuntimeSession,
   autoReconnectSavedConnection,
@@ -11,7 +13,10 @@ import {
   reconnectSavedConnection,
   reconnectSsh,
   restartLocalSession as restartRuntimeLocalSession,
+  startContainerSession as startRuntimeContainerSession,
   startLocalSession as startRuntimeLocalSession,
+  startSerialSession as startRuntimeSerialSession,
+  type DetachedSessionTransfer,
   type KeepaliveOptions,
 } from '../../lib/ipc'
 import type { ConnectionDraft, ConnectionRequest, HostKeyApproval } from '../../domain/connection/types'
@@ -21,6 +26,7 @@ export type SessionReconnectSource =
   | { kind: 'saved'; connectionId: string; draft: ConnectionDraft }
   | { kind: 'request'; draft: ConnectionDraft }
   | { kind: 'local'; profileId?: string; request: StartLocalSessionRequest }
+  | { kind: 'serial'; profileId?: string; request: StartSerialSessionRequest }
 
 export interface ManagedSession extends SessionState {
   reconnectSource: SessionReconnectSource
@@ -50,6 +56,8 @@ type SessionAction =
   | { type: 'reconnect-failed'; sessionId: string; message: string }
   | { type: 'reconnect-scheduled'; sessionId: string; attempt: number; reconnectAt: string; code?: string }
   | { type: 'reconnect-cancelled'; sessionId: string }
+  | { type: 'adopted'; sessions: ManagedSession[] }
+  | { type: 'released'; sessionId: string }
 
 export const initialSessionControllerState: SessionControllerState = {
   sessions: [],
@@ -163,6 +171,24 @@ export function sessionReducer(
           autoReconnectCode: 'RECONNECT-NOT-ALLOWED',
         } : session),
       }
+    case 'adopted': {
+      const existingIds = new Set(state.sessions.map((s) => s.id))
+      const incoming = action.sessions.filter((s) => !existingIds.has(s.id))
+      if (incoming.length === 0) return state
+      return {
+        ...state,
+        sessions: [...state.sessions, ...incoming],
+        activeSessionId: state.activeSessionId ?? incoming[0].id,
+      }
+    }
+    case 'released': {
+      const remaining = state.sessions.filter((s) => s.id !== action.sessionId)
+      return {
+        ...state,
+        sessions: remaining,
+        activeSessionId: state.activeSessionId === action.sessionId ? remaining[0]?.id : state.activeSessionId,
+      }
+    }
   }
 }
 
@@ -259,6 +285,75 @@ export function useSessionController(settings?: Pick<TerminalSettings, 'autoReco
       dispatch({ type: 'create-failed', message: normalizeCommandError(error).message })
       throw error
     }
+  }, [])
+
+  const startSerialSession = useCallback(async (request: StartSerialSessionRequest) => {
+    dispatch({ type: 'create-started' })
+    try {
+      const session = await startRuntimeSerialSession(request)
+      const managed: ManagedSession = {
+        ...session,
+        backend: session.backend ?? 'serial',
+        reconnectSource: { kind: 'serial', profileId: request.profileId, request },
+        reconnectGeneration: 0,
+        reconnecting: false,
+      }
+      dispatch({ type: 'created', session: managed })
+      return managed
+    } catch (error) {
+      dispatch({ type: 'create-failed', message: normalizeCommandError(error).message })
+      throw error
+    }
+  }, [])
+
+  const startContainerSession = useCallback(async (request: StartContainerSessionRequest) => {
+    dispatch({ type: 'create-started' })
+    try {
+      const session = await startRuntimeContainerSession(request)
+      const managed: ManagedSession = {
+        ...session,
+        backend: session.backend ?? 'localPty',
+        reconnectSource: {
+          kind: 'local',
+          request: {
+            title: session.title,
+            columns: request.columns,
+            rows: request.rows,
+          },
+        },
+        reconnectGeneration: 0,
+        reconnecting: false,
+      }
+      dispatch({ type: 'created', session: managed })
+      return managed
+    } catch (error) {
+      dispatch({ type: 'create-failed', message: normalizeCommandError(error).message })
+      throw error
+    }
+  }, [])
+
+  const adoptDetachedSessions = useCallback((transfers: readonly DetachedSessionTransfer[]) => {
+    const adopted: ManagedSession[] = transfers.map((item) => ({
+      id: item.sessionId,
+      title: item.title,
+      backend: item.backend,
+      status: item.status,
+      startedAt: item.startedAt,
+      reconnectSource: (item.reconnectSourceJson as SessionReconnectSource | undefined) ?? {
+        kind: 'local',
+        request: { title: item.title, columns: 100, rows: 30 },
+      },
+      reconnectGeneration: 0,
+      reconnecting: false,
+    }))
+    dispatch({ type: 'adopted', sessions: adopted })
+  }, [])
+
+  const releaseSessionLocally = useCallback((sessionId: string) => {
+    const timer = reconnectTimers.current.get(sessionId)
+    if (timer) window.clearTimeout(timer)
+    reconnectTimers.current.delete(sessionId)
+    dispatch({ type: 'released', sessionId })
   }, [])
 
   const restartLocalSession = useCallback(async (sessionId: string, request: StartLocalSessionRequest) => {
@@ -411,11 +506,15 @@ export function useSessionController(settings?: Pick<TerminalSettings, 'autoReco
     startSession,
     startSavedSession,
     startLocalSession,
+    startSerialSession,
+    startContainerSession,
     restartLocalSession,
     reconnectSession,
     reconnectSavedSession,
     closeSession,
     activateSession,
     cancelAutoReconnect,
+    adoptDetachedSessions,
+    releaseSessionLocally,
   }
 }

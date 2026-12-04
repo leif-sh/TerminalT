@@ -166,6 +166,10 @@ impl AssetStore {
                 .then_some(request.private_key_path)
                 .flatten()
                 .filter(|value| !value.is_empty()),
+            certificate_path: (request.auth_type == AuthType::PrivateKey)
+                .then_some(request.certificate_path)
+                .flatten()
+                .filter(|value| !value.trim().is_empty()),
             agent_key_fingerprint: (request.auth_type == AuthType::Agent)
                 .then_some(request.agent_key_fingerprint)
                 .flatten()
@@ -184,6 +188,7 @@ impl AssetStore {
                 connection.username = identity.username.clone();
                 connection.auth_type = identity.auth_type;
                 connection.private_key_path = identity.private_key_path.clone();
+                connection.certificate_path = identity.certificate_path.clone();
                 connection.agent_key_fingerprint = identity.agent_key_fingerprint.clone();
                 connection.updated_at = now.clone();
             }
@@ -378,12 +383,13 @@ impl AssetStore {
             }
         }
 
-        let (username, auth_type, private_key_path, agent_key_fingerprint) =
+        let (username, auth_type, private_key_path, certificate_path, agent_key_fingerprint) =
             if let Some(identity) = &linked_identity {
                 (
                     identity.username.clone(),
                     identity.auth_type,
                     identity.private_key_path.clone(),
+                    identity.certificate_path.clone(),
                     identity.agent_key_fingerprint.clone(),
                 )
             } else {
@@ -391,6 +397,10 @@ impl AssetStore {
                     request.username.trim().to_owned(),
                     request.auth_type,
                     request.private_key_path.filter(|value| !value.is_empty()),
+                    request
+                        .certificate_path
+                        .map(|value| value.trim().to_owned())
+                        .filter(|value| !value.is_empty()),
                     request
                         .agent_key_fingerprint
                         .filter(|value| !value.is_empty()),
@@ -406,6 +416,7 @@ impl AssetStore {
             auth_type,
             credential_ref: credential_ref.clone(),
             private_key_path,
+            certificate_path,
             agent_key_fingerprint,
             identity_id: linked_identity.map(|item| item.id),
             proxy: request.proxy.map(|proxy| crate::models::ProxyProfile {
@@ -900,24 +911,32 @@ impl AssetStore {
             .identity_id
             .as_deref()
             .and_then(|identity_id| identities.iter().find(|item| item.id == identity_id));
-        let (username, auth_type, credential_ref, private_key_path, agent_key_fingerprint) =
-            if let Some(identity) = identity {
-                (
-                    identity.username.clone(),
-                    identity.auth_type,
-                    identity.credential_ref.as_deref(),
-                    identity.private_key_path.clone(),
-                    identity.agent_key_fingerprint.clone(),
-                )
-            } else {
-                (
-                    profile.username.clone(),
-                    profile.auth_type,
-                    profile.credential_ref.as_deref(),
-                    profile.private_key_path.clone(),
-                    profile.agent_key_fingerprint.clone(),
-                )
-            };
+        let (
+            username,
+            auth_type,
+            credential_ref,
+            private_key_path,
+            certificate_path,
+            agent_key_fingerprint,
+        ) = if let Some(identity) = identity {
+            (
+                identity.username.clone(),
+                identity.auth_type,
+                identity.credential_ref.as_deref(),
+                identity.private_key_path.clone(),
+                identity.certificate_path.clone(),
+                identity.agent_key_fingerprint.clone(),
+            )
+        } else {
+            (
+                profile.username.clone(),
+                profile.auth_type,
+                profile.credential_ref.as_deref(),
+                profile.private_key_path.clone(),
+                profile.certificate_path.clone(),
+                profile.agent_key_fingerprint.clone(),
+            )
+        };
 
         let secret = match temporary_secret {
             Some(secret) => Some(Zeroizing::new(secret)),
@@ -965,6 +984,7 @@ impl AssetStore {
                     .unwrap_or_default()
             }),
             private_key_path,
+            certificate_path,
             private_key_passphrase: (auth_type == AuthType::PrivateKey)
                 .then(|| {
                     secret
@@ -1349,6 +1369,7 @@ impl AssetStore {
                         auth_type: entry.auth_type,
                         credential_ref: None,
                         private_key_path: entry.private_key_path.clone(),
+                        certificate_path: existing.certificate_path,
                         agent_key_fingerprint: None,
                         identity_id: None,
                         proxy: None,
@@ -1396,6 +1417,7 @@ impl AssetStore {
                         auth_type: entry.auth_type,
                         credential_ref: None,
                         private_key_path: entry.private_key_path.clone(),
+                        certificate_path: None,
                         agent_key_fingerprint: None,
                         identity_id: None,
                         proxy: None,
@@ -1633,6 +1655,24 @@ fn validate_identity_request(request: &SaveIdentityRequest) -> Result<(), AppErr
         if !metadata.is_file() {
             return Err(AppError::validation("所选私钥路径不是文件"));
         }
+        validate_optional_certificate_path(request.certificate_path.as_deref())?;
+    }
+    Ok(())
+}
+
+fn validate_optional_certificate_path(path: Option<&str>) -> Result<(), AppError> {
+    let Some(trimmed) = path.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(());
+    };
+    if trimmed.chars().count() > 1024 || trimmed.contains(['\0', '\r', '\n']) {
+        return Err(AppError::validation("SSH 证书路径无效"));
+    }
+    let metadata = fs::metadata(trimmed)
+        .map_err(|error| AppError::validation(format!("无法读取所选 SSH 证书文件：{error}")))?;
+    if !metadata.is_file() || metadata.len() > 64 * 1024 {
+        return Err(AppError::validation(
+            "所选 SSH 证书路径不是有效文件或超出 64 KB 上限",
+        ));
     }
     Ok(())
 }
@@ -1750,6 +1790,7 @@ fn validate_connection(request: &SaveConnectionRequest) -> Result<(), AppError> 
         if !metadata.is_file() {
             return Err(AppError::validation("所选私钥路径不是文件"));
         }
+        validate_optional_certificate_path(request.certificate_path.as_deref())?;
     }
     Ok(())
 }
@@ -2284,6 +2325,7 @@ mod tests {
             secret: Some("must-not-be-in-json".to_owned()),
             remember_credential: true,
             private_key_path: None,
+            certificate_path: None,
             agent_key_fingerprint: None,
             identity_id: None,
             proxy: None,
@@ -2680,6 +2722,7 @@ mod tests {
                 secret: Some("shared-vault-secret".to_owned()),
                 remember_credential: true,
                 private_key_path: None,
+                certificate_path: None,
                 agent_key_fingerprint: None,
                 note: Some("team login".to_owned()),
             })
@@ -2770,6 +2813,49 @@ mod tests {
             .unwrap();
         assert_eq!(deleted, 2);
         assert!(store.snapshot().unwrap().connections.is_empty());
+    }
+
+    #[test]
+    fn certificate_path_persists_through_identity_and_connection_roundtrip() {
+        let directory = tempfile::tempdir().unwrap();
+        let key_path = directory.path().join("id_ed25519");
+        let cert_path = directory.path().join("id_ed25519-cert.pub");
+        std::fs::write(&key_path, b"dummy-key").unwrap();
+        std::fs::write(&cert_path, b"dummy-cert").unwrap();
+
+        let store = AssetStore::new(
+            directory.path().join("connections.json"),
+            std::sync::Arc::new(MemoryVault::default()),
+        );
+        let identity = store
+            .save_identity(SaveIdentityRequest {
+                id: None,
+                name: "Cert Identity".to_owned(),
+                username: "deploy".to_owned(),
+                auth_type: AuthType::PrivateKey,
+                secret: None,
+                remember_credential: false,
+                private_key_path: Some(key_path.display().to_string()),
+                certificate_path: Some(cert_path.display().to_string()),
+                agent_key_fingerprint: None,
+                note: None,
+            })
+            .unwrap();
+        assert_eq!(
+            identity.certificate_path.as_deref(),
+            Some(cert_path.to_string_lossy().as_ref())
+        );
+
+        let mut req = request(DEFAULT_GROUP_ID);
+        req.identity_id = Some(identity.id.clone());
+        req.secret = None;
+        req.remember_credential = false;
+        let saved = store.save_connection(req).unwrap();
+        let resolved = store.connection_request(&saved.id, None).unwrap();
+        assert_eq!(
+            resolved.certificate_path.as_deref(),
+            Some(cert_path.to_string_lossy().as_ref())
+        );
     }
 }
 

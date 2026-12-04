@@ -4942,7 +4942,7 @@ dependencies = [
 
 [[package]]
 name = "terminalt"
-version = "0.1.0-24"
+version = "0.1.0-25"
 dependencies = [
  "chrono",
  "encoding_rs",
