@@ -29,7 +29,7 @@
   "bundle": {
     "active": true,
     "createUpdaterArtifacts": false,
-    "targets": ["nsis"],
+    "targets": ["nsis", "msi"],
     "publisher": "TerminalT Contributors",
     "copyright": "Copyright © 2026 TerminalT Contributors",
     "license": "MIT",

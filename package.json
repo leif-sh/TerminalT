@@ -12,7 +12,7 @@
     "release:test": "npm run lint && npm test && npm run build && cargo fmt --manifest-path src-tauri/Cargo.toml -- --check && cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path src-tauri/Cargo.toml",
     "release:audit": "node scripts/release/security-audit.mjs",
     "release:prepare-updater": "node scripts/release/prepare-updater-config.mjs",
-    "release:bundle": "npm run release:prepare-updater && npm run release:test && npm run release:audit && tauri build --bundles nsis --config src-tauri/tauri.release.conf.json",
+    "release:bundle": "npm run release:prepare-updater && npm run release:test && npm run release:audit && tauri build --bundles nsis,msi --config src-tauri/tauri.release.conf.json",
     "release:checksums": "node scripts/release/verify-artifacts.mjs",
     "preview": "vite preview",
     "tauri": "tauri"

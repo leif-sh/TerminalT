@@ -44,6 +44,8 @@ jobs:
           path: |
             src-tauri/target/release/bundle/nsis/*.exe
             src-tauri/target/release/bundle/nsis/*.exe.sig
+            src-tauri/target/release/bundle/msi/*.msi
+            src-tauri/target/release/bundle/msi/*.msi.sig
             release-checksums.sha256
             latest.json
             release-provenance.json
@@ -55,8 +57,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          $installer = (Get-ChildItem -LiteralPath 'src-tauri/target/release/bundle/nsis' -Filter '*.exe' | Select-Object -First 1).FullName
-          gh release create "$env:RELEASE_TAG" --verify-tag --draft --title "TerminalT $env:RELEASE_TAG" $installer "$installer.sig" release-checksums.sha256 latest.json release-provenance.json
+          $nsisInstaller = (Get-ChildItem -LiteralPath 'src-tauri/target/release/bundle/nsis' -Filter '*.exe' | Select-Object -First 1).FullName
+          $msiInstaller = (Get-ChildItem -LiteralPath 'src-tauri/target/release/bundle/msi' -Filter '*.msi' | Select-Object -First 1).FullName
+          gh release create "$env:RELEASE_TAG" --verify-tag --draft --title "TerminalT $env:RELEASE_TAG" $nsisInstaller "$nsisInstaller.sig" $msiInstaller "$msiInstaller.sig" release-checksums.sha256 latest.json release-provenance.json
       - name: Publish approved draft
         if: ${{ inputs.publish }}
         shell: pwsh

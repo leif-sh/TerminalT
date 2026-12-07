@@ -11,29 +11,38 @@ if (process.env.TERMINALT_RELEASE_TAG && process.env.TERMINALT_RELEASE_TAG !== `
 }
 const files = []
 await walk(bundle)
-const installers = files.filter((path) => basename(path).includes(`_${manifest.version}_`) && /\.exe$/.test(path))
-if (installers.length !== 1) throw new Error(`Expected exactly one NSIS installer for ${manifest.version}, found ${installers.length}.`)
-const lines = []
-const path = installers[0]
-const signaturePath = `${path}.sig`
-const signature = (await readFile(signaturePath, 'utf8')).trim()
-if (!signature || signature.length > 4096) throw new Error('Updater signature is missing or invalid.')
-const hash = createHash('sha256').update(await readFile(path)).digest('hex')
-lines.push(`${hash}  ${basename(path)}`)
+const nsisInstallers = files.filter((path) => basename(path).includes(`_${manifest.version}_`) && /\.exe$/.test(path))
+if (nsisInstallers.length !== 1) throw new Error(`Expected exactly one NSIS installer for ${manifest.version}, found ${nsisInstallers.length}.`)
+const msiInstallers = files.filter((path) => basename(path).includes(`_${manifest.version}_`) && /\.msi$/.test(path))
+if (msiInstallers.length !== 1) throw new Error(`Expected exactly one MSI installer for ${manifest.version}, found ${msiInstallers.length}.`)
+
+const nsisPath = nsisInstallers[0]
+const msiPath = msiInstallers[0]
+const nsisSignature = (await readFile(`${nsisPath}.sig`, 'utf8')).trim()
+if (!nsisSignature || nsisSignature.length > 4096) throw new Error('NSIS updater signature is missing or invalid.')
+const msiSignature = (await readFile(`${msiPath}.sig`, 'utf8')).trim()
+if (!msiSignature || msiSignature.length > 4096) throw new Error('MSI updater signature is missing or invalid.')
+
+const nsisHash = createHash('sha256').update(await readFile(nsisPath)).digest('hex')
+const msiHash = createHash('sha256').update(await readFile(msiPath)).digest('hex')
+const lines = [
+  `${nsisHash}  ${basename(nsisPath)}`,
+  `${msiHash}  ${basename(msiPath)}`,
+]
 await writeFile(output, `${lines.join('\n')}\n`)
-const downloadUrl = `https://github.com/leif-sh/TerminalT/releases/download/v${manifest.version}/${encodeURIComponent(basename(path))}`
+const downloadUrl = `https://github.com/leif-sh/TerminalT/releases/download/v${manifest.version}/${encodeURIComponent(basename(nsisPath))}`
 const latest = {
   version: manifest.version,
   notes: process.env.TERMINALT_RELEASE_NOTES ?? `TerminalT ${manifest.version} stable update`,
   pub_date: releaseDate(),
   minimumDirectVersion: process.env.TERMINALT_MINIMUM_DIRECT_VERSION ?? '0.1.0-11',
   schemaMigration: process.env.TERMINALT_SCHEMA_MIGRATION === 'true',
-  sha256: hash,
+  sha256: nsisHash,
   platforms: {
-    'windows-x86_64': { signature, url: downloadUrl },
+    'windows-x86_64': { signature: nsisSignature, url: downloadUrl },
   },
 }
-validateLatest(latest, basename(path))
+validateLatest(latest, basename(nsisPath))
 await writeFile('latest.json', `${JSON.stringify(latest, null, 2)}\n`)
 const cliPackage = JSON.parse(await readFile('node_modules/@tauri-apps/cli/package.json', 'utf8'))
 const provenance = {
@@ -43,12 +52,26 @@ const provenance = {
   node: process.version,
   rustc: execFileSync('rustc', ['--version'], { encoding: 'utf8' }).trim(),
   tauriCli: cliPackage.version,
-  artifact: basename(path),
-  sha256: hash,
+  artifact: basename(nsisPath),
+  sha256: nsisHash,
   signaturePresent: true,
+  artifacts: [
+    {
+      type: 'nsis',
+      artifact: basename(nsisPath),
+      sha256: nsisHash,
+      signaturePresent: true,
+    },
+    {
+      type: 'msi',
+      artifact: basename(msiPath),
+      sha256: msiHash,
+      signaturePresent: true,
+    },
+  ],
 }
 await writeFile('release-provenance.json', `${JSON.stringify(provenance, null, 2)}\n`)
-console.log(`Verified signed updater artifact and generated latest.json for ${manifest.version}.`)
+console.log(`Verified signed NSIS and MSI updater artifacts and generated latest.json for ${manifest.version}.`)
 
 function validateLatest(latest, artifactName) {
   if (!/^\d+\.\d+\.\d+-\d+$/.test(latest.version) || !/^\d+\.\d+\.\d+-\d+$/.test(latest.minimumDirectVersion)) {
