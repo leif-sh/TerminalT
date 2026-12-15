@@ -599,6 +599,7 @@ pub enum RemoteWatchConflictAction {
 #[serde(rename_all = "kebab-case")]
 pub enum TerminalEncoding {
     #[default]
+    #[serde(rename = "utf-8", alias = "utf8")]
     Utf8,
     Gbk,
     Gb18030,
@@ -1526,6 +1527,26 @@ pub struct TrayActionPayload {
 #[cfg(test)]
 mod tests {
     use super::{AuthType, ConnectionRequest, SendEnvEntry, SshAlgorithmPolicy, TerminalEncoding};
+
+    #[test]
+    fn connection_encoding_matches_frontend_and_reads_legacy_utf8() {
+        for (input, expected, output) in [
+            ("utf-8", TerminalEncoding::Utf8, "utf-8"),
+            ("utf8", TerminalEncoding::Utf8, "utf-8"),
+            ("gbk", TerminalEncoding::Gbk, "gbk"),
+            ("gb18030", TerminalEncoding::Gb18030, "gb18030"),
+        ] {
+            let request: ConnectionRequest = serde_json::from_value(serde_json::json!({
+                "name": "test", "host": "localhost", "port": 22, "username": "user",
+                "authType": "password", "columns": 80, "rows": 24, "timeoutSeconds": 15,
+                "encoding": input
+            }))
+            .unwrap();
+            assert_eq!(request.encoding, expected);
+            assert_eq!(serde_json::to_value(request.encoding).unwrap(), output);
+        }
+        assert!(serde_json::from_str::<TerminalEncoding>(r#""utf-16""#).is_err());
+    }
 
     fn request() -> ConnectionRequest {
         ConnectionRequest {
