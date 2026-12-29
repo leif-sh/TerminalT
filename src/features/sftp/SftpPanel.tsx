@@ -1,4 +1,6 @@
 import {
+  Suspense,
+  lazy,
   useCallback,
   useEffect,
   useMemo,
@@ -63,7 +65,9 @@ import {
   type AppCommandError,
 } from '../../lib/ipc'
 import type { RemoteTextFile } from '../../domain/operations/types'
-import { RemoteCodeEditor } from './RemoteCodeEditor'
+const RemoteCodeEditor = lazy(() =>
+  import('./RemoteCodeEditor').then((module) => ({ default: module.RemoteCodeEditor })),
+)
 import {
   filterAndSortLocalEntries,
   filterAndSortRemoteEntries,
@@ -1277,14 +1281,16 @@ export function SftpPanel({
       )}
 
       {editor && (
-        <RemoteCodeEditor
-          sessionId={session.id}
-          file={editor}
-          onChange={setEditor}
-          onClose={() => setEditor(undefined)}
-          onOpenExternal={openExternalPath}
-          onError={(cause) => setError(normalizeCommandError(cause))}
-        />
+        <Suspense fallback={<div className="remote-editor-backdrop" role="presentation" />}>
+          <RemoteCodeEditor
+            sessionId={session.id}
+            file={editor}
+            onChange={setEditor}
+            onClose={() => setEditor(undefined)}
+            onOpenExternal={openExternalPath}
+            onError={(cause) => setError(normalizeCommandError(cause))}
+          />
+        </Suspense>
       )}
     </aside>
   )

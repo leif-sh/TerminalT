@@ -3,7 +3,6 @@ import { FitAddon } from '@xterm/addon-fit'
 import { SearchAddon } from '@xterm/addon-search'
 import { Unicode11Addon } from '@xterm/addon-unicode11'
 import { WebLinksAddon } from '@xterm/addon-web-links'
-import { WebglAddon } from '@xterm/addon-webgl'
 import { Terminal, type IDecoration, type IMarker } from '@xterm/xterm'
 import '@xterm/xterm/css/xterm.css'
 import { useDialog } from '../../components/dialogContext'
@@ -193,21 +192,28 @@ export function TerminalView({
     terminal.loadAddon(webLinksAddon)
     terminal.open(container)
 
-    let webglAddon: WebglAddon | undefined
+    let disposed = false
+    let webglAddon: { dispose: () => void } | undefined
     let webglDisposed = false
-    try {
-      webglAddon = new WebglAddon()
-      webglAddon.onContextLoss(() => {
-        if (!webglDisposed) {
-          webglDisposed = true
-          webglAddon?.dispose()
+    void import('@xterm/addon-webgl')
+      .then(({ WebglAddon }) => {
+        if (disposed) return
+        try {
+          const addon = new WebglAddon()
+          addon.onContextLoss(() => {
+            if (!webglDisposed) {
+              webglDisposed = true
+              addon.dispose()
+              webglAddon = undefined
+            }
+          })
+          terminal.loadAddon(addon)
+          webglAddon = addon
+        } catch {
           webglAddon = undefined
         }
       })
-      terminal.loadAddon(webglAddon)
-    } catch {
-      webglAddon = undefined
-    }
+      .catch(() => undefined)
 
     terminalRef.current = terminal
     fitAddonRef.current = fitAddon
@@ -406,7 +412,6 @@ export function TerminalView({
       return true
     })
 
-    let disposed = false
     let unlisten: (() => void) | undefined
     void listenToSessionOutput((payload) => {
       if (payload.sessionId === session.id && !disposed) terminal.write(new Uint8Array(payload.data))

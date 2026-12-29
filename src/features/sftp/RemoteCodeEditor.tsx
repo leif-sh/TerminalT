@@ -1,25 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Compartment, EditorState } from '@codemirror/state'
+import { Compartment, EditorState, type Extension } from '@codemirror/state'
 import { EditorView, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers } from '@codemirror/view'
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
 import { bracketMatching, HighlightStyle, StreamLanguage, syntaxHighlighting } from '@codemirror/language'
 import { openSearchPanel, search, searchKeymap } from '@codemirror/search'
 import { tags } from '@lezer/highlight'
-import { javascript } from '@codemirror/lang-javascript'
-import { json } from '@codemirror/lang-json'
-import { python } from '@codemirror/lang-python'
-import { yaml } from '@codemirror/lang-yaml'
-import { xml } from '@codemirror/lang-xml'
-import { html } from '@codemirror/lang-html'
-import { css } from '@codemirror/lang-css'
-import { markdown } from '@codemirror/lang-markdown'
-import { sql } from '@codemirror/lang-sql'
-import { rust } from '@codemirror/lang-rust'
-import { shell } from '@codemirror/legacy-modes/mode/shell'
-import { nginx } from '@codemirror/legacy-modes/mode/nginx'
-import { toml } from '@codemirror/legacy-modes/mode/toml'
-import { properties } from '@codemirror/legacy-modes/mode/properties'
-import { dockerFile } from '@codemirror/legacy-modes/mode/dockerfile'
 import { useDialog } from '../../components/dialogContext'
 import type { RemoteTextFile } from '../../domain/operations/types'
 import { normalizeCommandError, saveRemoteText } from '../../lib/ipc'
@@ -54,43 +39,87 @@ const LANGUAGE_LABELS: Record<EditorLanguageId, string> = {
   plaintext: '纯文本',
 }
 
-function buildLanguageExtension(language: EditorLanguageId) {
-  switch (language) {
-    case 'javascript':
-      return javascript({ jsx: true })
-    case 'typescript':
-      return javascript({ jsx: true, typescript: true })
-    case 'json':
-      return json()
-    case 'python':
-      return python()
-    case 'yaml':
-      return yaml()
-    case 'xml':
-      return xml()
-    case 'html':
-      return html()
-    case 'css':
-      return css()
-    case 'markdown':
-      return markdown()
-    case 'sql':
-      return sql()
-    case 'rust':
-      return rust()
-    case 'shell':
-      return StreamLanguage.define(shell)
-    case 'nginx':
-      return StreamLanguage.define(nginx)
-    case 'toml':
-      return StreamLanguage.define(toml)
-    case 'ini':
-      return StreamLanguage.define(properties)
-    case 'dockerfile':
-      return StreamLanguage.define(dockerFile)
-    case 'plaintext':
-      return []
-  }
+const languageExtensionCache = new Map<EditorLanguageId, Promise<Extension>>()
+
+async function loadLanguageExtension(language: EditorLanguageId): Promise<Extension> {
+  if (language === 'plaintext') return []
+  const cached = languageExtensionCache.get(language)
+  if (cached) return cached
+
+  const loader = (async (): Promise<Extension> => {
+    switch (language) {
+      case 'javascript': {
+        const { javascript } = await import('@codemirror/lang-javascript')
+        return javascript({ jsx: true })
+      }
+      case 'typescript': {
+        const { javascript } = await import('@codemirror/lang-javascript')
+        return javascript({ jsx: true, typescript: true })
+      }
+      case 'json': {
+        const { json } = await import('@codemirror/lang-json')
+        return json()
+      }
+      case 'python': {
+        const { python } = await import('@codemirror/lang-python')
+        return python()
+      }
+      case 'yaml': {
+        const { yaml } = await import('@codemirror/lang-yaml')
+        return yaml()
+      }
+      case 'xml': {
+        const { xml } = await import('@codemirror/lang-xml')
+        return xml()
+      }
+      case 'html': {
+        const { html } = await import('@codemirror/lang-html')
+        return html()
+      }
+      case 'css': {
+        const { css } = await import('@codemirror/lang-css')
+        return css()
+      }
+      case 'markdown': {
+        const { markdown } = await import('@codemirror/lang-markdown')
+        return markdown()
+      }
+      case 'sql': {
+        const { sql } = await import('@codemirror/lang-sql')
+        return sql()
+      }
+      case 'rust': {
+        const { rust } = await import('@codemirror/lang-rust')
+        return rust()
+      }
+      case 'shell': {
+        const { shell } = await import('@codemirror/legacy-modes/mode/shell')
+        return StreamLanguage.define(shell)
+      }
+      case 'nginx': {
+        const { nginx } = await import('@codemirror/legacy-modes/mode/nginx')
+        return StreamLanguage.define(nginx)
+      }
+      case 'toml': {
+        const { toml } = await import('@codemirror/legacy-modes/mode/toml')
+        return StreamLanguage.define(toml)
+      }
+      case 'ini': {
+        const { properties } = await import('@codemirror/legacy-modes/mode/properties')
+        return StreamLanguage.define(properties)
+      }
+      case 'dockerfile': {
+        const { dockerFile } = await import('@codemirror/legacy-modes/mode/dockerfile')
+        return StreamLanguage.define(dockerFile)
+      }
+    }
+  })().catch(() => {
+    languageExtensionCache.delete(language)
+    return []
+  })
+
+  languageExtensionCache.set(language, loader)
+  return loader
 }
 
 const terminalEditorTheme = EditorView.theme(
@@ -290,7 +319,7 @@ export function RemoteCodeEditor({
         terminalEditorTheme,
         syntaxHighlighting(terminalHighlightStyle),
         readOnlyCompartment.current.of(readOnlyExt),
-        languageCompartment.current.of(buildLanguageExtension(language)),
+        languageCompartment.current.of([]),
         keymap.of([
           ...defaultKeymap,
           ...historyKeymap,
@@ -339,10 +368,22 @@ export function RemoteCodeEditor({
           EditorState.readOnly.of(readOnly),
           EditorView.editable.of(!readOnly),
         ]),
-        languageCompartment.current.reconfigure(buildLanguageExtension(language)),
       ],
     })
-  }, [language, readOnly])
+  }, [readOnly, file.path])
+
+  useEffect(() => {
+    let cancelled = false
+    void loadLanguageExtension(language).then((extension) => {
+      if (cancelled || !viewRef.current) return
+      viewRef.current.dispatch({
+        effects: [languageCompartment.current.reconfigure(extension)],
+      })
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [language, file.path])
 
   const close = async () => {
     if (

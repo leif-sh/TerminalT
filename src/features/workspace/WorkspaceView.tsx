@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { save } from '@tauri-apps/plugin-dialog'
 import { Icon } from '../../components/Icon'
 import { DropdownMenu, MenuDivider, MenuItem, MenuSection } from '../../components/DropdownMenu'
@@ -16,9 +16,15 @@ import {
   writeSession,
 } from '../../lib/ipc'
 import type { ManagedSession } from '../sessions/useSessionController'
-import { SftpPanel } from '../sftp/SftpPanel'
-import { TerminalView } from '../terminal/TerminalView'
-import { OperationsPanel } from '../operations/OperationsPanel'
+const SftpPanel = lazy(() =>
+  import('../sftp/SftpPanel').then((module) => ({ default: module.SftpPanel })),
+)
+const TerminalView = lazy(() =>
+  import('../terminal/TerminalView').then((module) => ({ default: module.TerminalView })),
+)
+const OperationsPanel = lazy(() =>
+  import('../operations/OperationsPanel').then((module) => ({ default: module.OperationsPanel })),
+)
 import { t, useI18n } from '../../lib/i18n'
 import {
   connectedPaneIdsForTab,
@@ -687,8 +693,7 @@ export function WorkspaceView(props: WorkspaceViewProps) {
           const session = props.sessions.find((candidate) => candidate.id === sessionId)
           if (!session || session.backend === 'localPty' || session.backend === 'serial') return null
           const visible = tab.id === activeTab?.id && leaf.id === tab.activePaneId && sftpPanes.has(leaf.id)
-          return <SftpPanel
-            key={`${leaf.id}:${session.id}`}
+          return <Suspense fallback={null} key={`${leaf.id}:${session.id}`}><SftpPanel
             session={session}
             visible={visible}
             onClose={() => setSftpPanes((current) => { const next = new Set(current); next.delete(leaf.id); return next })}
@@ -697,7 +702,7 @@ export function WorkspaceView(props: WorkspaceViewProps) {
             transferMaxConcurrency={props.settings.transferMaxConcurrency}
             connectionId={leaf.sessionRef?.connectionId}
             terminalCwd={remoteCwdBySession[session.id]}
-          />
+          /></Suspense>
         }))}
         {!activeTab ? (
           <EmptyWorkspace
@@ -782,14 +787,16 @@ export function WorkspaceView(props: WorkspaceViewProps) {
       </div>
       <footer className="workspace-footer"><span><Icon name="shield" />{t('layoutSecurityFootnote')}</span><span>{activeTab ? `${leafNodes(activeTab.root).length}/10 panes` : 'IPC v1'}</span></footer>
       {props.operationsOpen && (
-        <OperationsPanel
-          sessions={props.sessions}
-          activeSessionId={activeSessionId}
-          activeConnectionId={activeLeaf?.sessionRef?.connectionId}
-          assets={props.assets}
-          onQuickCommandsChanged={props.onQuickCommandsChanged}
-          onClose={props.onCloseOperations}
-        />
+        <Suspense fallback={null}>
+          <OperationsPanel
+            sessions={props.sessions}
+            activeSessionId={activeSessionId}
+            activeConnectionId={activeLeaf?.sessionRef?.connectionId}
+            assets={props.assets}
+            onQuickCommandsChanged={props.onQuickCommandsChanged}
+            onClose={props.onCloseOperations}
+          />
+        </Suspense>
       )}
     </section>
   )
@@ -908,22 +915,24 @@ function PaneTree(props: PaneTreeProps) {
         </header>
         <div className="pane-content">
           {session ? <>
-            <TerminalView
-              session={session}
-              active={active}
-              settings={props.settings}
-              onReconnect={() => props.onReconnectSession(session.id)}
-              onCancelAutoReconnect={() => props.onCancelAutoReconnect(session.id)}
-              onRemoteCwdChange={(path) => props.onRemoteCwdChange(session.id, path)}
-              syncBroadcastActive={paneInBroadcast}
-              syncBroadcastCount={props.syncBroadcast?.paneIds.length ?? 0}
-              onSyncInput={props.onSyncInput}
-              onExitSyncBroadcast={props.onExitSyncBroadcast}
-              activeLoggingLabel={activeLoggingLabel}
-              onTerminalNotification={props.onTerminalNotification}
-              onRegisterScrollbackExporter={props.onRegisterScrollbackExporter}
-              onDimensionsChange={props.onDimensionsChange}
-            />
+            <Suspense fallback={<div className="pane-placeholder" role="status"><p>正在初始化终端…</p></div>}>
+              <TerminalView
+                session={session}
+                active={active}
+                settings={props.settings}
+                onReconnect={() => props.onReconnectSession(session.id)}
+                onCancelAutoReconnect={() => props.onCancelAutoReconnect(session.id)}
+                onRemoteCwdChange={(path) => props.onRemoteCwdChange(session.id, path)}
+                syncBroadcastActive={paneInBroadcast}
+                syncBroadcastCount={props.syncBroadcast?.paneIds.length ?? 0}
+                onSyncInput={props.onSyncInput}
+                onExitSyncBroadcast={props.onExitSyncBroadcast}
+                activeLoggingLabel={activeLoggingLabel}
+                onTerminalNotification={props.onTerminalNotification}
+                onRegisterScrollbackExporter={props.onRegisterScrollbackExporter}
+                onDimensionsChange={props.onDimensionsChange}
+              />
+            </Suspense>
           </> : (
             <div className="pane-placeholder">
               <span className="pane-placeholder-icon"><Icon name={node.sessionRef && !isLocal ? 'connection' : 'terminal'} /></span>
