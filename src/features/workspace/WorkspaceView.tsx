@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { save } from '@tauri-apps/plugin-dialog'
 import { Icon } from '../../components/Icon'
+import { DropdownMenu, MenuDivider, MenuItem, MenuSection } from '../../components/DropdownMenu'
 import { ENVIRONMENT_TAG_META, type ConnectionAssetSnapshot } from '../../domain/connection/types'
 import { resolveDefaultLocalTarget, type DetectedLocalShell, type LocalProfileSnapshot } from '../../domain/local/types'
 import type { QuickCommandSnapshot, SessionLogFormat, SessionLogStatus } from '../../domain/operations/types'
@@ -55,6 +56,8 @@ interface WorkspaceViewProps {
   onStartLocalSession: (profileId?: string, title?: string) => void
   onOpenSerialModal?: () => void
   onOpenContainerModal?: () => void
+  onOpenCommandPalette?: () => void
+  onOpenSshConfigImport?: () => void
   onActivateTab: (tabId: string) => void
   onActivatePane: (tabId: string, paneId: string) => void
   onSplit: (direction: 'horizontal' | 'vertical') => void
@@ -455,88 +458,168 @@ export function WorkspaceView(props: WorkspaceViewProps) {
           </div>
         </div>
         <div className="workspace-actions">
-          <div className="layout-template" aria-label={locale === 'en-US' ? 'Layout Templates' : '布局模板'}>
-            <button type="button" onClick={() => props.onApplyTemplate(1)} title="1">1</button>
-            <button type="button" onClick={() => props.onApplyTemplate(2)} title="2">2</button>
-            <button type="button" onClick={() => props.onApplyTemplate(4)} title="4">4</button>
-          </div>
-          <button className="toolbar-button" type="button" disabled={!activeTab} onClick={() => props.onSplit('horizontal')} title={`${t('splitRight')} (${props.settings.shortcuts.splitHorizontal})`}><span className="split-glyph">▥</span>{t('splitRight')}</button>
-          <button className="toolbar-button" type="button" disabled={!activeTab} onClick={() => props.onSplit('vertical')} title={`${t('splitDown')} (${props.settings.shortcuts.splitVertical})`}><span className="split-glyph">▤</span>{t('splitDown')}</button>
-          <button
-            className={zoomedPaneId ? 'toolbar-button active' : 'toolbar-button'}
-            type="button"
-            disabled={activeTabPaneCount < 2}
-            onClick={() => toggleZoomPane()}
-            title={`${zoomedPaneId ? t('restorePane') : t('zoomPane')} (${props.settings.shortcuts.toggleZoomPane})`}
-          >
-            {zoomedPaneId ? t('restorePane') : t('zoomPane')}
-          </button>
-          <button
-            className={syncBroadcast ? 'toolbar-button active' : 'toolbar-button'}
-            type="button"
-            disabled={activeTabConnectedPaneIds.length < 2}
-            onClick={toggleSyncBroadcast}
-            title={t('syncBroadcast')}
-          >
-            {t('syncBroadcast')}
-          </button>
-          <button
-            className={activeLogs?.plain ? 'toolbar-button active' : 'toolbar-button'}
-            type="button"
-            disabled={!activeSessionId}
-            onClick={() => void toggleSessionLogging('plain-text')}
-            title={activeLogs?.plain ? t('stopSessionLog') : t('sessionLog')}
-          >
-            {activeLogs?.plain ? t('stopSessionLog') : t('sessionLog')}
-          </button>
-          <button
-            className={activeLogs?.cast ? 'toolbar-button active' : 'toolbar-button'}
-            type="button"
-            disabled={!activeSessionId}
-            onClick={() => void toggleSessionLogging('asciinema-cast')}
-            title={activeLogs?.cast ? t('stopRecordCast') : t('recordCast')}
-          >
-            {activeLogs?.cast ? t('stopRecordCast') : t('recordCast')}
-          </button>
-          <button
-            className="toolbar-button"
-            type="button"
-            disabled={!activeSessionId}
-            onClick={() => void exportActiveScrollback()}
-            title={t('exportScrollback')}
-          >
-            {t('exportScrollback')}
-          </button>
-          {props.onOpenCastPlayer && (
-            <button
-              className="toolbar-button"
-              type="button"
-              onClick={() => props.onOpenCastPlayer?.()}
-              title={t('playbackCast')}
-            >
-              {t('playbackCast')}
-            </button>
+          {activeTab ? (
+            <>
+              <DropdownMenu
+                triggerIcon="layout"
+                triggerLabel={t('layoutMenu')}
+                showCaret
+                ariaLabel={t('layoutMenu')}
+                title={t('groupSectionLayout')}
+                active={Boolean(zoomedPaneId || props.fullscreen)}
+                align="right"
+              >
+                <div className="dropdown-layout-grid" role="group" aria-label={locale === 'en-US' ? 'Layout Templates' : '布局模板'}>
+                  <button type="button" onClick={() => props.onApplyTemplate(1)} title={t('layoutSingle')}>{t('layoutSingle')}</button>
+                  <button type="button" onClick={() => props.onApplyTemplate(2)} title={t('layoutDual')}>{t('layoutDual')}</button>
+                  <button type="button" onClick={() => props.onApplyTemplate(4)} title={t('layoutQuad')}>{t('layoutQuad')}</button>
+                </div>
+                <MenuDivider />
+                <MenuSection label={t('groupSectionLayout')}>
+                  <MenuItem
+                    icon="layout"
+                    label={t('splitRight')}
+                    shortcut={props.settings.shortcuts.splitHorizontal}
+                    onClick={() => props.onSplit('horizontal')}
+                  />
+                  <MenuItem
+                    icon="layout"
+                    label={t('splitDown')}
+                    shortcut={props.settings.shortcuts.splitVertical}
+                    onClick={() => props.onSplit('vertical')}
+                  />
+                  <MenuItem
+                    icon="sliders"
+                    label={zoomedPaneId ? t('restorePane') : t('zoomPane')}
+                    shortcut={props.settings.shortcuts.toggleZoomPane}
+                    disabled={activeTabPaneCount < 2}
+                    active={Boolean(zoomedPaneId)}
+                    onClick={() => toggleZoomPane()}
+                  />
+                  {props.onToggleFullscreen && (
+                    <MenuItem
+                      icon="terminal"
+                      label={props.fullscreen ? t('exitFullscreenMode') : t('fullscreenMode')}
+                      shortcut={props.settings.shortcuts.toggleFullscreen}
+                      active={Boolean(props.fullscreen)}
+                      onClick={props.onToggleFullscreen}
+                    />
+                  )}
+                </MenuSection>
+              </DropdownMenu>
+
+              <DropdownMenu
+                triggerIcon="sliders"
+                triggerLabel={t('sessionToolsMenu')}
+                showCaret
+                ariaLabel={t('sessionToolsMenu')}
+                title={t('groupSectionRecording')}
+                indicatorDot={Boolean(syncBroadcast || activeLogs?.plain || activeLogs?.cast)}
+                active={Boolean(syncBroadcast || activeLogs?.plain || activeLogs?.cast)}
+                align="right"
+              >
+                <MenuItem
+                  icon="connection"
+                  label={t('syncBroadcast')}
+                  disabled={activeTabConnectedPaneIds.length < 2}
+                  active={Boolean(syncBroadcast)}
+                  onClick={toggleSyncBroadcast}
+                />
+                <MenuDivider />
+                <MenuSection label={t('groupSectionRecording')}>
+                  <MenuItem
+                    icon="log"
+                    label={activeLogs?.plain ? t('stopSessionLog') : `${t('sessionLog')} (.log)`}
+                    disabled={!activeSessionId}
+                    active={Boolean(activeLogs?.plain)}
+                    onClick={() => void toggleSessionLogging('plain-text')}
+                  />
+                  <MenuItem
+                    icon="log"
+                    label={activeLogs?.cast ? t('stopRecordCast') : `${t('recordCast')} (.cast)`}
+                    disabled={!activeSessionId}
+                    active={Boolean(activeLogs?.cast)}
+                    onClick={() => void toggleSessionLogging('asciinema-cast')}
+                  />
+                  <MenuItem
+                    icon="download"
+                    label={t('exportScrollback')}
+                    disabled={!activeSessionId}
+                    onClick={() => void exportActiveScrollback()}
+                  />
+                </MenuSection>
+                {props.onOpenCastPlayer && (
+                  <>
+                    <MenuDivider />
+                    <MenuItem
+                      icon="terminal"
+                      label={t('playbackCast')}
+                      onClick={() => props.onOpenCastPlayer?.()}
+                    />
+                  </>
+                )}
+              </DropdownMenu>
+
+              <button
+                className={activeTab && !activeIsNonSsh && sftpPanes.has(activeTab.activePaneId) ? 'toolbar-button active' : 'toolbar-button'}
+                type="button"
+                disabled={!activeSessionId || activeIsNonSsh}
+                onClick={toggleSftp}
+                title={activeIsNonSsh ? (activeIsSerial ? 'SERIAL-UNSUPPORTED' : 'LOCAL-PTY-UNSUPPORTED') : `${t('filesPanel')} (${props.settings.shortcuts.toggleSftp})`}
+              >
+                <Icon name="folder" />
+                <span className="toolbar-label">{t('filesPanel')}</span>
+              </button>
+              <button
+                className={props.operationsOpen ? 'toolbar-button active' : 'toolbar-button'}
+                type="button"
+                onClick={props.onToggleOperations}
+                title={`${t('operationsPanel')} (${props.settings.shortcuts.toggleOperations})`}
+              >
+                <Icon name="server" />
+                <span className="toolbar-label">{t('operationsPanel')}</span>
+              </button>
+            </>
+          ) : (
+            props.onOpenCommandPalette && (
+              <button
+                className="toolbar-button"
+                type="button"
+                onClick={props.onOpenCommandPalette}
+                title={`${t('commandPaletteShort')} (${props.settings.shortcuts.commandPalette})`}
+              >
+                <Icon name="command" />
+                <span className="toolbar-label">{t('commandPaletteShort')}</span>
+              </button>
+            )
           )}
-          <button className={activeTab && !activeIsNonSsh && sftpPanes.has(activeTab.activePaneId) ? 'toolbar-button active' : 'toolbar-button'} type="button" disabled={!activeSessionId || activeIsNonSsh} onClick={toggleSftp} title={activeIsNonSsh ? (activeIsSerial ? 'SERIAL-UNSUPPORTED' : 'LOCAL-PTY-UNSUPPORTED') : `${t('filesPanel')} (${props.settings.shortcuts.toggleSftp})`}><Icon name="folder" />{t('filesPanel')}</button>
-          <button className={props.operationsOpen ? 'toolbar-button active' : 'toolbar-button'} type="button" onClick={props.onToggleOperations} title={`${t('operationsPanel')} (${props.settings.shortcuts.toggleOperations})`}><Icon name="server" />{t('operationsPanel')}</button>
-          {props.onToggleFullscreen && (
-            <button className={props.fullscreen ? 'toolbar-button active' : 'toolbar-button'} type="button" onClick={props.onToggleFullscreen} title={`${props.fullscreen ? t('exitFullscreenMode') : t('fullscreenMode')} (${props.settings.shortcuts.toggleFullscreen} / F11)`}>
-              {props.fullscreen ? t('exitFullscreenMode') : t('fullscreenMode')}
-            </button>
-          )}
+
           {props.isDetachedWindow && props.onMergeToMain ? (
             <button className="primary-button" type="button" onClick={props.onMergeToMain}>{t('mergeToMain')}</button>
           ) : (
-            <>
-              <button className="toolbar-button" type="button" onClick={() => props.onStartLocalSession()} title={defaultLocal ? `${t('localTerminal')} (${defaultLocal.name})` : t('localTerminal')}><Icon name="terminal" />{t('localTerminal')}</button>
+            <DropdownMenu
+              triggerIcon="plus"
+              triggerLabel={locale === 'en-US' ? 'New' : '新建'}
+              showCaret
+              triggerClassName="primary-button"
+              ariaLabel={t('createMenu')}
+              title={t('createMenu')}
+              align="right"
+            >
+              <MenuItem icon="connection" label={t('newSshConnection')} onClick={props.onNewConnection} />
+              <MenuItem
+                icon="terminal"
+                label={t('localTerminal')}
+                hint={defaultLocal?.name}
+                onClick={() => props.onStartLocalSession()}
+              />
               {props.onOpenSerialModal && (
-                <button className="toolbar-button" type="button" onClick={props.onOpenSerialModal} title={t('openSerialConsole')}>{t('serialConsole')}</button>
+                <MenuItem icon="plug" label={t('serialConsole')} onClick={props.onOpenSerialModal} />
               )}
               {props.onOpenContainerModal && (
-                <button className="toolbar-button" type="button" onClick={props.onOpenContainerModal} title={t('openContainerShell')}>{t('containerShell')}</button>
+                <MenuItem icon="box" label={t('containerShell')} onClick={props.onOpenContainerModal} />
               )}
-              <button className="primary-button" type="button" onClick={props.onNewConnection}><Icon name="plus" />{t('newConnection')}</button>
-            </>
+            </DropdownMenu>
           )}
         </div>
       </header>
@@ -618,11 +701,12 @@ export function WorkspaceView(props: WorkspaceViewProps) {
         }))}
         {!activeTab ? (
           <EmptyWorkspace
-            detectedLocalShells={props.detectedLocalShells}
             onNewConnection={props.onNewConnection}
             onStartLocalSession={props.onStartLocalSession}
             onOpenSerialModal={props.onOpenSerialModal}
             onOpenContainerModal={props.onOpenContainerModal}
+            onOpenSshConfigImport={props.onOpenSshConfigImport}
+            onOpenCommandPalette={props.onOpenCommandPalette}
           />
         ) : props.tabs.map((tab) => (
           <div className="workspace-tab-surface" hidden={tab.id !== activeTab.id} key={tab.id}>
@@ -918,17 +1002,19 @@ function beginResize(event: ReactPointerEvent<HTMLButtonElement>, direction: 'ho
 }
 
 function EmptyWorkspace({
-  detectedLocalShells,
   onNewConnection,
   onStartLocalSession,
   onOpenSerialModal,
   onOpenContainerModal,
+  onOpenSshConfigImport,
+  onOpenCommandPalette,
 }: {
-  detectedLocalShells: DetectedLocalShell[]
   onNewConnection: () => void
   onStartLocalSession: (profileId?: string, title?: string) => void
   onOpenSerialModal?: () => void
   onOpenContainerModal?: () => void
+  onOpenSshConfigImport?: () => void
+  onOpenCommandPalette?: () => void
 }) {
   const { t } = useI18n()
   return <div className="empty-workspace">
@@ -939,20 +1025,21 @@ function EmptyWorkspace({
     <div className="empty-workspace-actions">
       <button className="primary-button large" type="button" onClick={() => onStartLocalSession()}><Icon name="terminal" />{t('openLocalTerminal')}</button>
       <button className="secondary-button large" type="button" onClick={onNewConnection}><Icon name="connection" />{t('newSshConnection')}</button>
-      {onOpenSerialModal && (
-        <button className="secondary-button large" type="button" onClick={onOpenSerialModal}>{t('openSerialConsole')}</button>
-      )}
-      {onOpenContainerModal && (
-        <button className="secondary-button large" type="button" onClick={onOpenContainerModal}>{t('openContainerShell')}</button>
-      )}
     </div>
-    {detectedLocalShells.length > 0 && (
-      <div className="pane-shell-chips">
-        {detectedLocalShells.slice(0, 5).map((shell) => (
-          <button key={shell.id} type="button" onClick={() => onStartLocalSession(shell.id, shell.name)}>
-            {shell.name}
-          </button>
-        ))}
+    {(onOpenSerialModal || onOpenContainerModal || onOpenSshConfigImport || onOpenCommandPalette) && (
+      <div className="empty-secondary-links">
+        {onOpenSerialModal && (
+          <button type="button" onClick={onOpenSerialModal}><Icon name="plug" />{t('serialConsole')}</button>
+        )}
+        {onOpenContainerModal && (
+          <button type="button" onClick={onOpenContainerModal}><Icon name="box" />{t('containerShell')}</button>
+        )}
+        {onOpenSshConfigImport && (
+          <button type="button" onClick={onOpenSshConfigImport}><Icon name="download" />{t('importSshConfigShort')}</button>
+        )}
+        {onOpenCommandPalette && (
+          <button type="button" onClick={onOpenCommandPalette}><Icon name="command" />{t('commandPaletteShort')}</button>
+        )}
       </div>
     )}
     <span className="empty-footnote">{t('emptyWorkspaceFootnote')}</span>

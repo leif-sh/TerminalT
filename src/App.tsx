@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { open, save } from '@tauri-apps/plugin-dialog'
 import './App.css'
 import { Icon } from './components/Icon'
+import { DropdownMenu, MenuDivider, MenuItem, MenuSection } from './components/DropdownMenu'
 import { useDialog } from './components/dialogContext'
 import { useSessionController } from './features/sessions/useSessionController'
 import { WorkspaceView } from './features/workspace/WorkspaceView'
@@ -442,6 +443,10 @@ function App() {
 
   const activeWorkspaceSessionId = workspace.activeTab ? workspace.runtime.sessionsByPane[workspace.activeTab.activePaneId] : undefined
   const activeWorkspaceSession = sessions.find((candidate) => candidate.id === activeWorkspaceSessionId)
+  const connectedSessionCount = useMemo(
+    () => sessions.filter((candidate) => candidate.status === 'connected').length,
+    [sessions],
+  )
 
   const paletteItems = useMemo<PaletteItem[]>(() => {
     const items: PaletteItem[] = []
@@ -813,6 +818,7 @@ function App() {
             onToggleOperations={() => setOperationsOpen((value) => !value)}
             onCloseOperations={() => setOperationsOpen(false)}
             onOpenCastPlayer={(path) => setCastPlayerState({ open: true, path })}
+            onOpenCommandPalette={() => setCommandPaletteOpen(true)}
             onQuickCommandsChanged={setQuickCommands}
             onNewConnection={() => { setQuickSource(undefined); setDialogDraft({ ...initialConnectionDraft, timeoutSeconds: terminalSettings.connectionTimeoutSeconds }); setConnectionDialogOpen(true) }}
             onStartLocalSession={(profileId, title) => { void openLocalSession(profileId, title) }}
@@ -865,8 +871,16 @@ function App() {
             onClick={() => setView('connections')}
             aria-current={view === 'connections' ? 'page' : undefined}
           >
-            <Icon name="connection" />
-            {t('connections')}
+            <Icon name="terminal" />
+            <span className="nav-label">{tr('workspaceNav')}</span>
+            {connectedSessionCount > 0 && (
+              <span
+                className="nav-badge"
+                aria-label={`${connectedSessionCount} ${tr('activeSessionsCount')}`}
+              >
+                {connectedSessionCount}
+              </span>
+            )}
           </button>
           <button
             className={view === 'tunnels' ? 'nav-item active' : 'nav-item'}
@@ -875,7 +889,7 @@ function App() {
             aria-current={view === 'tunnels' ? 'page' : undefined}
           >
             <Icon name="tunnel" />
-            {tr('tunnels')}
+            <span className="nav-label">{tr('tunnels')}</span>
           </button>
           <button
             className={view === 'settings' ? 'nav-item active' : 'nav-item'}
@@ -884,19 +898,34 @@ function App() {
             aria-current={view === 'settings' ? 'page' : undefined}
           >
             <Icon name="settings" />
-            {t('settings')}
+            <span className="nav-label">{t('settings')}</span>
           </button>
         </div>
 
+        <button
+          className="nav-palette-trigger"
+          type="button"
+          onClick={() => { setChromeDrawerOpen(false); setCommandPaletteOpen(true) }}
+          title={`${tr('commandPaletteShort')} (${terminalSettings.shortcuts.commandPalette})`}
+          aria-label={tr('commandPaletteLabel')}
+        >
+          <Icon name="command" />
+          <span className="nav-palette-label">{tr('commandPaletteShort')}</span>
+          <kbd>{terminalSettings.shortcuts.commandPalette}</kbd>
+        </button>
+
         <div className="nav-footer">
-          <span className="phase-chip">{t('stageZeroLabel')}</span>
+          <div className="nav-version-row">
+            <span className="phase-chip">
+              {health?.appVersion && health.appVersion !== 'browser-preview'
+                ? `v${health.appVersion}`
+                : t('healthUnavailable')}
+            </span>
+          </div>
           <div className="health-row">
             <span className={`health-dot ${healthError ? 'error' : health ? 'ready' : ''}`} />
             <span>{healthError ?? (health ? t('healthReady') : t('healthChecking'))}</span>
           </div>
-          {health?.appVersion === 'browser-preview' && (
-            <span className="preview-label">{t('healthUnavailable')}</span>
-          )}
         </div>
       </nav>
 
@@ -939,6 +968,7 @@ function App() {
               onOpenSshConfigImport={() => setSshConfigImportOpen(true)}
               onOpenSerialModal={() => setSerialModalOpen(true)}
               onOpenContainerModal={() => setContainerModalOpen(true)}
+              onOpenCastPlayer={() => setCastPlayerState({ open: true })}
             />
             <WorkspaceView
               tabs={workspace.snapshot.tabs}
@@ -960,6 +990,8 @@ function App() {
               onDetachTab={(tabId) => { void handleDetachTab(tabId) }}
               onOpenSerialModal={() => setSerialModalOpen(true)}
               onOpenContainerModal={() => setContainerModalOpen(true)}
+              onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+              onOpenSshConfigImport={() => setSshConfigImportOpen(true)}
               onToggleOperations={() => setOperationsOpen((value) => !value)}
               onCloseOperations={() => setOperationsOpen(false)}
               onOpenCastPlayer={(path) => setCastPlayerState({ open: true, path })}
@@ -1174,6 +1206,7 @@ interface ConnectionsPanelProps {
   onOpenSshConfigImport: () => void
   onOpenSerialModal: () => void
   onOpenContainerModal: () => void
+  onOpenCastPlayer: () => void
 }
 
 function ConnectionsPanel({
@@ -1204,13 +1237,14 @@ function ConnectionsPanel({
   onOpenSshConfigImport,
   onOpenSerialModal,
   onOpenContainerModal,
+  onOpenCastPlayer,
 }: ConnectionsPanelProps) {
-  useI18n()
+  const { locale, t: tr } = useI18n()
   const dialog = useDialog()
+  const [sidebarTab, setSidebarTab] = useState<'hosts' | 'local'>('hosts')
   const [query, setQuery] = useState('')
   const [quickTarget, setQuickTarget] = useState('')
   const [quickError, setQuickError] = useState<string>()
-  const [groupName, setGroupName] = useState('')
   const [selectedId, setSelectedId] = useState<string>()
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set())
   const [draggedConnectionId, setDraggedConnectionId] = useState<string>()
@@ -1452,140 +1486,256 @@ function ConnectionsPanel({
   }
 
   const selectedBatchProfiles = (assets?.connections ?? []).filter((profile) => selectedBatchIds.has(profile.id))
+  const normalizedQuery = query.trim().toLowerCase()
+  const filteredLocalShells = useMemo(
+    () => (normalizedQuery
+      ? detectedLocalShells.filter((shell) => `${shell.name} ${shell.shellKind} ${shell.executable}`.toLowerCase().includes(normalizedQuery))
+      : detectedLocalShells),
+    [detectedLocalShells, normalizedQuery],
+  )
+  const filteredLocalProfiles = useMemo(
+    () => (normalizedQuery
+      ? localProfiles.profiles.filter((profile) => `${profile.name} ${profile.shellKind} ${profile.executable}`.toLowerCase().includes(normalizedQuery))
+      : localProfiles.profiles),
+    [localProfiles.profiles, normalizedQuery],
+  )
+  const defaultLocalTarget = resolveDefaultLocalTarget(detectedLocalShells, localProfiles)
+
+  const promptNewRootGroup = () => {
+    void dialog.prompt({
+      title: tr('newGroup'),
+      placeholder: locale === 'en-US' ? 'Enter group name' : '输入分组名称',
+      maxLength: 64,
+    }).then((name) => {
+      if (name?.trim()) void onCreateGroup(name.trim())
+    })
+  }
 
   return (
     <aside className="connections-panel" aria-label={t('connectionCenter')}>
       <header className="panel-header">
         <div>
-          <span className="eyebrow">SSH</span>
+          <span className="eyebrow">{sidebarTab === 'hosts' ? 'SSH' : 'LOCAL'}</span>
           <h1>{t('connectionCenter')}</h1>
         </div>
-        <button className="icon-button" type="button" onClick={onNewConnection} aria-label={t('newConnection')} title={t('newConnection')}>
-          <Icon name="plus" />
-        </button>
+        <div className="panel-header-actions">
+          <DropdownMenu
+            triggerIcon="plus"
+            triggerClassName="icon-button"
+            ariaLabel={tr('createMenu')}
+            title={tr('createMenu')}
+            align="right"
+          >
+            <MenuSection label={tr('groupSectionSessions')}>
+              <MenuItem icon="connection" label={tr('newSshHost')} onClick={onNewConnection} />
+              <MenuItem icon="terminal" label={tr('openLocalTerminal')} onClick={() => onOpenLocalSession()} />
+              <MenuItem icon="plug" label={tr('openSerialConsole')} onClick={onOpenSerialModal} />
+              <MenuItem icon="box" label={tr('openContainerShell')} onClick={onOpenContainerModal} />
+            </MenuSection>
+            <MenuDivider />
+            <MenuSection label={tr('groupSectionAssets')}>
+              <MenuItem icon="folder" label={tr('newGroup')} onClick={() => { setSidebarTab('hosts'); promptNewRootGroup() }} />
+              <MenuItem icon="download" label={tr('importSshConfigFull')} onClick={onOpenSshConfigImport} />
+            </MenuSection>
+          </DropdownMenu>
+          <DropdownMenu
+            triggerIcon="more"
+            triggerClassName="icon-button"
+            ariaLabel={tr('manageMenu')}
+            title={tr('manageMenu')}
+            active={batchMode}
+            align="right"
+          >
+            <MenuItem
+              icon="sliders"
+              label={batchMode ? tr('exitMultiSelect') : tr('multiSelect')}
+              active={batchMode}
+              onClick={() => {
+                setSidebarTab('hosts')
+                setBatchMode((current) => !current)
+                setSelectedBatchIds(new Set())
+              }}
+            />
+            <MenuDivider />
+            <MenuSection label={tr('groupSectionVault')}>
+              <MenuItem icon="shield" label={tr('credentialTemplates')} onClick={onOpenIdentities} />
+              <MenuItem icon="key" label={tr('sshKeysManager')} onClick={onOpenSshKeys} />
+            </MenuSection>
+            <MenuDivider />
+            <MenuSection label={tr('groupSectionTools')}>
+              <MenuItem icon="terminal" label={tr('localSettings')} onClick={onManageLocalProfiles} />
+              <MenuItem icon="log" label={tr('playbackCast')} onClick={onOpenCastPlayer} />
+            </MenuSection>
+          </DropdownMenu>
+        </div>
       </header>
 
       <label className="search-field">
         <Icon name="search" />
-        <input type="search" placeholder={t('searchConnections')} value={query} onChange={(event) => setQuery(event.target.value)} aria-label={t('searchConnections')} />
+        <input
+          type="search"
+          placeholder={sidebarTab === 'hosts' ? t('searchConnections') : tr('localDevicesTab')}
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          aria-label={t('searchConnections')}
+        />
         <button className="search-shortcut-button" type="button" onClick={onOpenCommandPalette} title={`打开全局命令面板 (${commandPaletteShortcut})`}>
           <kbd>{commandPaletteShortcut}</kbd>
         </button>
       </label>
 
-      <div className="asset-tools-bar" role="toolbar" aria-label={t('connectionCenter')}>
-        <button type="button" onClick={onOpenSshConfigImport}>{t('importSshConfig')}</button>
-        <button type="button" onClick={onOpenIdentities}>{t('credentialTemplates')}</button>
-        <button type="button" onClick={onOpenSshKeys}>{t('sshKeysManager')}</button>
-        <button type="button" onClick={onOpenSerialModal}>{t('serialConsole')}</button>
-        <button type="button" onClick={onOpenContainerModal}>{t('containerShell')}</button>
+      <div className="sidebar-scope-tabs" role="tablist" aria-label={tr('connectionCenter')}>
         <button
           type="button"
-          className={batchMode ? 'active' : undefined}
-          onClick={() => {
-            setBatchMode((current) => !current)
-            setSelectedBatchIds(new Set())
-          }}
-        >{batchMode ? t('exitMultiSelect') : t('multiSelect')}</button>
+          role="tab"
+          aria-selected={sidebarTab === 'hosts'}
+          className={sidebarTab === 'hosts' ? 'active' : undefined}
+          onClick={() => setSidebarTab('hosts')}
+        >
+          {tr('hostsTab')}
+          {(assets?.connections.length ?? 0) > 0 && <span className="count-badge">{assets?.connections.length}</span>}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={sidebarTab === 'local'}
+          className={sidebarTab === 'local' ? 'active' : undefined}
+          onClick={() => setSidebarTab('local')}
+        >
+          {tr('localDevicesTab')}
+        </button>
       </div>
 
-      {batchMode && (
-        <div className="batch-bar">
-          <span>已选 {selectedBatchProfiles.length} 项</span>
-          <div className="batch-actions">
-            <button
-              type="button"
-              disabled={selectedBatchProfiles.length === 0}
-              onClick={() => onBatchConnect(selectedBatchProfiles)}
-            >批量连接</button>
-            <select
-              aria-label="批量移动到分组"
-              value={batchTargetGroupId}
-              onChange={(event) => setBatchTargetGroupId(event.target.value)}
-            >
-              {groupOptions.map((opt) => (
-                <option key={opt.id} value={opt.id}>{opt.label}</option>
-              ))}
-            </select>
-            <button
-              type="button"
-              disabled={selectedBatchIds.size === 0 || !batchTargetGroupId}
-              onClick={() => {
-                void onMoveConnections([...selectedBatchIds], batchTargetGroupId)
-                setSelectedBatchIds(new Set())
-              }}
-            >移动</button>
-            <button
-              type="button"
-              className="danger"
-              disabled={selectedBatchIds.size === 0}
-              onClick={async () => {
-                if (await dialog.confirm({
-                  title: `批量删除 ${selectedBatchIds.size} 个连接`,
-                  message: '已建立的会话不会关闭，本地私钥文件不会被删除。',
-                  confirmLabel: '确认删除',
-                  danger: true,
-                })) {
-                  await onBatchDelete([...selectedBatchIds])
-                  setSelectedBatchIds(new Set())
-                }
-              }}
-            >删除</button>
-          </div>
-        </div>
-      )}
+      <div className="connections-panel-body">
+        {sidebarTab === 'hosts' ? (
+          <>
+            {batchMode && (
+              <div className="batch-bar">
+                <span>已选 {selectedBatchProfiles.length} 项</span>
+                <div className="batch-actions">
+                  <button
+                    type="button"
+                    disabled={selectedBatchProfiles.length === 0}
+                    onClick={() => onBatchConnect(selectedBatchProfiles)}
+                  >批量连接</button>
+                  <select
+                    aria-label="批量移动到分组"
+                    value={batchTargetGroupId}
+                    onChange={(event) => setBatchTargetGroupId(event.target.value)}
+                  >
+                    {groupOptions.map((opt) => (
+                      <option key={opt.id} value={opt.id}>{opt.label}</option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={selectedBatchIds.size === 0 || !batchTargetGroupId}
+                    onClick={() => {
+                      void onMoveConnections([...selectedBatchIds], batchTargetGroupId)
+                      setSelectedBatchIds(new Set())
+                    }}
+                  >移动</button>
+                  <button
+                    type="button"
+                    className="danger"
+                    disabled={selectedBatchIds.size === 0}
+                    onClick={async () => {
+                      if (await dialog.confirm({
+                        title: `批量删除 ${selectedBatchIds.size} 个连接`,
+                        message: '已建立的会话不会关闭，本地私钥文件不会被删除。',
+                        confirmLabel: '确认删除',
+                        danger: true,
+                      })) {
+                        await onBatchDelete([...selectedBatchIds])
+                        setSelectedBatchIds(new Set())
+                      }
+                    }}
+                  >删除</button>
+                </div>
+              </div>
+            )}
 
-      <section className="local-quick-panel" aria-label={t('localTerminal')}>
-        <div className="local-quick-head">
-          <span><Icon name="terminal" />{t('localTerminal')}</span>
-          <button type="button" onClick={onManageLocalProfiles}>{t('configure')}</button>
-        </div>
-        <button className="local-default-button" type="button" onClick={() => onOpenLocalSession()}>
-          {t('openDefaultLocalShell')}
-          <small>{resolveDefaultLocalTarget(detectedLocalShells, localProfiles)?.name ?? 'Auto'}</small>
-        </button>
-        {(detectedLocalShells.length > 0 || localProfiles.profiles.length > 0) && (
-          <div className="local-quick-chips">
-            {detectedLocalShells.slice(0, 4).map((shell) => (
-              <button key={shell.id} type="button" onClick={() => onOpenLocalSession(shell.id, shell.name)} title={shell.executable}>
-                <span>{formatShellKindBadge(shell.shellKind)}</span>
-                {shell.name}
-              </button>
-            ))}
-            {localProfiles.profiles.slice(0, 2).map((profile) => (
-              <button key={profile.id} type="button" onClick={() => onOpenLocalSession(profile.id, profile.name)} title={profile.executable}>
-                <span>{formatShellKindBadge(profile.shellKind)}</span>
-                {profile.name}
-              </button>
-            ))}
+            {error && <div className="inline-error" role="alert">{error}</div>}
+
+            {groupTree.map((node) => renderGroupNode(node))}
+
+            {(!assets || assets.connections.length === 0) && (
+              <div className="empty-list">
+                <div className="empty-icon"><Icon name="server" /></div>
+                <h2>{t('noConnections')}</h2>
+                <p>{t('noConnectionsHint')}</p>
+              </div>
+            )}
+          </>
+        ) : (
+          <div className="local-devices-list">
+            <div className="local-section-title">
+              <span><Icon name="terminal" />{tr('localTerminal')}</span>
+              <button type="button" onClick={onManageLocalProfiles}>{tr('configure')}</button>
+            </div>
+            <button className="local-default-button" type="button" onClick={() => onOpenLocalSession()}>
+              {tr('openDefaultLocalShell')}
+              <small>{defaultLocalTarget?.name ?? 'Auto'}</small>
+            </button>
+            {(filteredLocalShells.length > 0 || filteredLocalProfiles.length > 0) && (
+              <div className="local-quick-chips">
+                {filteredLocalShells.map((shell) => (
+                  <button key={shell.id} type="button" onClick={() => onOpenLocalSession(shell.id, shell.name)} title={shell.executable}>
+                    <span>{formatShellKindBadge(shell.shellKind)}</span>
+                    {shell.name}
+                  </button>
+                ))}
+                {filteredLocalProfiles.map((profile) => (
+                  <button key={profile.id} type="button" onClick={() => onOpenLocalSession(profile.id, profile.name)} title={profile.executable}>
+                    <span>{formatShellKindBadge(profile.shellKind)}</span>
+                    {profile.name}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="local-section-title">
+              <span><Icon name="box" />{tr('devicesAndContainers')}</span>
+            </div>
+            <button className="device-launcher-row" type="button" onClick={onOpenSerialModal}>
+              <span className="connection-list-icon"><Icon name="plug" /></span>
+              <span className="device-launcher-meta">
+                <strong>{tr('openSerialConsole')}</strong>
+                <small>COM / UART / Baud Rate</small>
+              </span>
+            </button>
+            <button className="device-launcher-row" type="button" onClick={onOpenContainerModal}>
+              <span className="connection-list-icon"><Icon name="box" /></span>
+              <span className="device-launcher-meta">
+                <strong>{tr('openContainerShell')}</strong>
+                <small>Docker / Kubernetes Pod Exec</small>
+              </span>
+            </button>
           </div>
         )}
-      </section>
-
-      {error && <div className="inline-error" role="alert">{error}</div>}
-      <div className="group-create">
-        <input value={groupName} onChange={(event) => setGroupName(event.target.value)} placeholder="新建根分组" maxLength={64} />
-        <button type="button" onClick={() => { if (groupName.trim()) { void onCreateGroup(groupName.trim()); setGroupName('') } }}><Icon name="plus" /></button>
       </div>
 
-      {groupTree.map((node) => renderGroupNode(node))}
-
-      {(!assets || assets.connections.length === 0) && <div className="empty-list">
-        <div className="empty-icon"><Icon name="server" /></div>
-        <h2>{t('noConnections')}</h2>
-        <p>{t('noConnectionsHint')}</p>
-      </div>}
-
-      <div className="prototype-card connection-entry">
-        <div className="prototype-icon"><Icon name="connection" /></div>
-        <div>
-          <strong>{t('quickConnect')}</strong>
-          <span>{t('quickConnectHint')}</span>
-        </div>
-        <input className="quick-target" value={quickTarget} onChange={(event) => setQuickTarget(event.target.value)} placeholder="user@host:22" aria-label={t('quickConnect')} />
-        {quickError && <span className="quick-error">{quickError}</span>}
-        <button type="button" onClick={openQuick}>{t('continueAction')}</button>
-      </div>
+      {sidebarTab === 'hosts' && (
+        <form
+          className="quick-connect-bar"
+          onSubmit={(event) => {
+            event.preventDefault()
+            openQuick()
+          }}
+        >
+          <input
+            className="quick-target"
+            value={quickTarget}
+            onChange={(event) => setQuickTarget(event.target.value)}
+            placeholder={tr('quickConnectPlaceholder')}
+            aria-label={tr('quickConnect')}
+          />
+          <button type="submit" aria-label={tr('continueAction')} title={tr('quickConnectHint')}>
+            <Icon name="chevron" />
+          </button>
+          {quickError && <span className="quick-error" role="alert">{quickError}</span>}
+        </form>
+      )}
     </aside>
   )
 }
@@ -1672,13 +1822,22 @@ function SettingsView({ currentVersion, settings, assets, detectedLocalShells, l
         <header className="panel-header">
           <div><span className="eyebrow">PREFERENCES</span><h1>{t('settings')}</h1></div>
         </header>
-        <button className={section === 'general' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('general')}><Icon name="settings" />{t('generalSettings')}</button>
-        <button className={section === 'terminal' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('terminal')}><Icon name="terminal" />{t('terminalSettings')}</button>
-        <button className={section === 'local' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('local')}><Icon name="terminal" />{t('localSettings')}</button>
-        <button className={section === 'shortcuts' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('shortcuts')}><Icon name="key" />{t('shortcutsSettings')}</button>
-        <button className={section === 'security' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('security')}><Icon name="shield" />{t('securitySettings')}</button>
-        <button className={section === 'updates' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('updates')}><Icon name="server" />{t('updatesSettings')}</button>
-        <button className={section === 'logs' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('logs')}><Icon name="server" />{t('logsSettings')}</button>
+        <div className="settings-nav-group">
+          <div className="settings-nav-group-label">{t('settingsGroupPreferences')}</div>
+          <button className={section === 'general' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('general')}><Icon name="settings" />{t('generalSettings')}</button>
+          <button className={section === 'terminal' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('terminal')}><Icon name="terminal" />{t('terminalSettings')}</button>
+          <button className={section === 'local' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('local')}><Icon name="sliders" />{t('localSettings')}</button>
+          <button className={section === 'shortcuts' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('shortcuts')}><Icon name="command" />{t('shortcutsSettings')}</button>
+        </div>
+        <div className="settings-nav-group">
+          <div className="settings-nav-group-label">{t('settingsGroupSecurity')}</div>
+          <button className={section === 'security' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('security')}><Icon name="shield" />{t('securitySettings')}</button>
+        </div>
+        <div className="settings-nav-group">
+          <div className="settings-nav-group-label">{t('settingsGroupSystem')}</div>
+          <button className={section === 'updates' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('updates')}><Icon name="download" />{t('updatesSettings')}</button>
+          <button className={section === 'logs' ? 'settings-nav active' : 'settings-nav'} type="button" onClick={() => setSection('logs')}><Icon name="log" />{t('logsSettings')}</button>
+        </div>
       </aside>
       <div className="settings-content">
         {error && <div className="settings-error" role="alert">{error}</div>}
