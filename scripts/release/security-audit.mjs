@@ -2,12 +2,19 @@ import { readFile, readdir, stat } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 
 const root = new URL('../../', import.meta.url).pathname.slice(1)
-const roots = ['src', 'src-tauri/src', 'src-tauri/capabilities', 'docs'].map((path) => join(root, path))
+const roots = ['src', 'src-tauri/src', 'src-tauri/capabilities', 'crates', 'docs'].map((path) => join(root, path))
 const forbidden = [
   /-----BEGIN (?:OPENSSH|RSA|EC|DSA) PRIVATE KEY-----/,
   /(?:password|passphrase|privateKeyPassphrase|secret)\s*:\s*["'][^"']{4,}["']/i,
 ]
-const allowedFixtures = new Set(['src-tauri/src/credentials.rs', 'src-tauri/src/assets.rs', 'src-tauri/src/diagnostics.rs'])
+const allowedFixtures = new Set([
+  'src-tauri/src/credentials.rs',
+  'src-tauri/src/assets.rs',
+  'src-tauri/src/diagnostics.rs',
+  'crates/terminalt-core/src/credentials.rs',
+  'crates/terminalt-core/src/assets.rs',
+  'crates/terminalt-core/src/diagnostics.rs',
+])
 let files = 0
 for (const base of roots) await walk(base)
 console.log(`Security audit passed: ${files} source and documentation files scanned.`)
