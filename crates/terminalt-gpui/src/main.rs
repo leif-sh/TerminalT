@@ -1,5 +1,7 @@
 mod assets;
 mod bridge;
+#[cfg(all(test, windows))]
+mod dpi_tests;
 mod interactive;
 #[cfg(test)]
 mod keyboard_tests;

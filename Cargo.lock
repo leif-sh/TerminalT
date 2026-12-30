@@ -6596,12 +6596,14 @@ dependencies = [
  "gpui",
  "log",
  "rand 0.10.5",
+ "raw-window-handle",
  "russh",
  "tempfile",
  "terminalt-core",
  "terminalt-terminal",
  "tokio",
  "uuid",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

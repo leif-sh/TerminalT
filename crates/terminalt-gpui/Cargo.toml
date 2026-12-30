@@ -21,3 +21,7 @@ russh = { version = "0.62.6", default-features = false, features = ["flate2", "r
 tokio = { version = "1", features = ["net"] }
 gpui = { version = "=0.2.2", features = ["test-support"] }
 tempfile = "3"
+
+[target.'cfg(windows)'.dev-dependencies]
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
