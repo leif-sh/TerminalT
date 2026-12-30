@@ -1,6 +1,8 @@
 mod assets;
 mod bridge;
 mod interactive;
+#[cfg(test)]
+mod keyboard_tests;
 mod text_field;
 mod theme;
 mod tree;
@@ -143,7 +145,6 @@ impl Workspace {
         };
 
         view.refresh(None, cx);
-        view.launch_local_shell(None, cx);
         view
     }
 
@@ -884,7 +885,11 @@ fn main() {
             },
             move |window, cx| {
                 let rx = event_rx_opt.take().expect("event receiver already taken");
-                cx.new(|cx| Workspace::new(core_for_view, rx, window, cx))
+                cx.new(|cx| {
+                    let mut view = Workspace::new(core_for_view, rx, window, cx);
+                    view.launch_local_shell(None, cx);
+                    view
+                })
             },
         )
         .expect("failed to open TerminalT GPUI window");
