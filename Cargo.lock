@@ -6509,6 +6509,7 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "log",
+ "tempfile",
  "terminalt-core",
  "terminalt-terminal",
  "tokio",

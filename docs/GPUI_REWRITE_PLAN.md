@@ -77,6 +77,13 @@ pub enum EditorBackend {
 
 ## 4. 里程碑与排期
 
+### M2 进度（开发中，0.1.0-29）
+
+- GPUI 继续使用独立的 `TerminalT-GPUI-Dev` 数据目录。资产侧栏按名称、主机、用户、分组和标签筛选，支持刷新、收藏与连接。跳板机必须已有可信指纹。
+- `Ctrl+Shift+N` 打开直连，Tab 切换字段，`Ctrl+S` 保存密码型连接到默认分组，密码不落盘。`Ctrl+Shift+F` 聚焦筛选，方向键选择，Enter 连接或提交临时凭据。
+- 核对首次指纹后用 `Ctrl+Enter` 信任，变更指纹需单独点击确认替换。Esc 取消。新会话成功建立后才关闭旧会话。
+- 待完成分组树与编辑删除、多轮交互认证、真实 SSH 键盘流程和 Windows 100% / 125% / 150% 缩放验收。
+
 | 阶段 | 核心目标 | 常规估算 | AI 协同估算 | 退出门禁 |
 | --- | --- | --- | --- | --- |
 | **M0** | Workspace 骨架与 `terminalt-core` 抽离（含 `metrics`、`session_log`、`remote_watch`） | 3.5～4.5 天 | 1.5～2 天 | `cargo fmt/clippy/test` 全绿、零 `tauri` 依赖、`src-tauri` 未破坏 |

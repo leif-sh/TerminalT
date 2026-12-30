@@ -1,3 +1,4 @@
+mod assets;
 mod bridge;
 mod text_field;
 mod theme;
@@ -13,8 +14,8 @@ use terminalt_core::{
     CoreEvent, CoreServices,
     local_pty::{detect_local_shells, start_local_session},
     models::{
-        AuthType, ConnectionRequest, DetectedLocalShell, HostKeyAction, HostKeyApproval,
-        HostKeyInspection, HostKeyStatus, SessionStatus, SshAlgorithmPolicy,
+        AuthType, ConnectionAssetSnapshot, ConnectionRequest, DetectedLocalShell, HostKeyAction,
+        HostKeyApproval, HostKeyInspection, HostKeyStatus, SessionStatus, SshAlgorithmPolicy,
         StartLocalSessionRequest, TerminalEncoding,
     },
     ssh_client::{inspect_route_host_key, start_session},
@@ -26,7 +27,7 @@ use uuid::Uuid;
 
 const MAX_EVENT_BATCH: usize = 128;
 
-struct M1AppView {
+struct Workspace {
     core: Arc<CoreServices>,
     terminal: Entity<TerminalView>,
     _terminal_sub: Subscription,
@@ -42,10 +43,20 @@ struct M1AppView {
     user_input: Entity<SimpleTextField>,
     secret_input: Entity<SimpleTextField>,
     pending_host_key: Option<(ConnectionRequest, HostKeyInspection)>,
+    pending_asset_id: Option<String>,
     connecting_ssh: bool,
+    operation: Option<(String, tokio::task::AbortHandle)>,
+    assets: Option<ConnectionAssetSnapshot>,
+    loading: bool,
+    prompt: Option<String>,
+    selected: usize,
+    scroll: gpui::ScrollHandle,
+    _filter_sub: Subscription,
+    asset_filter: Entity<SimpleTextField>,
+    asset_error: Option<String>,
 }
 
-impl M1AppView {
+impl Workspace {
     fn new(
         core: Arc<CoreServices>,
         mut event_rx: mpsc::Receiver<CoreEvent>,
@@ -63,7 +74,11 @@ impl M1AppView {
         let port_input = cx.new(|cx| SimpleTextField::new("22", "端口", false, cx));
         let user_input = cx.new(|cx| SimpleTextField::new("root", "用户名", false, cx));
         let secret_input = cx.new(|cx| SimpleTextField::new("", "SSH 密码", true, cx));
-
+        let asset_filter = cx.new(|cx| SimpleTextField::new("", "筛选连接", false, cx));
+        let filter_sub = cx.observe(&asset_filter, |view, _, cx| {
+            view.selected = 0;
+            cx.notify();
+        });
         // Foreground pump batching CoreEvents into GPUI state without starving frames.
         cx.spawn(async move |this, cx| {
             let mut batch = Vec::with_capacity(MAX_EVENT_BATCH);
@@ -104,9 +119,20 @@ impl M1AppView {
             user_input,
             secret_input,
             pending_host_key: None,
+            pending_asset_id: None,
             connecting_ssh: false,
+            assets: None,
+            loading: false,
+            prompt: None,
+            selected: 0,
+            scroll: gpui::ScrollHandle::new(),
+            operation: None,
+            _filter_sub: filter_sub,
+            asset_filter,
+            asset_error: None,
         };
 
+        view.refresh(None, cx);
         view.launch_local_shell(None, cx);
         view
     }
@@ -167,7 +193,7 @@ impl M1AppView {
                     }
                 }
                 CoreEvent::ConnectionProgress(payload) => {
-                    if self.connecting_ssh {
+                    if self.current(&payload.operation_id) {
                         self.session_status = payload.status;
                         self.status_message = Some(payload.message);
                         cx.notify();
@@ -187,8 +213,7 @@ impl M1AppView {
         if let Some(old_id) = self.active_session_id.take() {
             let _ = self.core.sessions.close(&old_id);
         }
-        self.pending_host_key = None;
-        self.connecting_ssh = false;
+        self.cancel(cx);
         self.cwd_display = None;
 
         let selected = shell_id
@@ -265,7 +290,7 @@ impl M1AppView {
         .detach();
     }
 
-    fn begin_ssh_inspect(&mut self, cx: &mut Context<Self>) {
+    fn begin_ssh_inspect(&mut self, save: bool, cx: &mut Context<Self>) {
         if self.connecting_ssh {
             return;
         }
@@ -280,6 +305,15 @@ impl M1AppView {
             }
         };
         let username = self.user_input.read(cx).value().trim().to_owned();
+        if save {
+            self.refresh(
+                Some(assets::Change::Save(Box::new(assets::profile(
+                    host, port, username,
+                )))),
+                cx,
+            );
+            return;
+        }
         let secret = self.secret_input.read(cx).value();
         self.secret_input.update(cx, |field, cx| field.clear(cx));
 
@@ -311,6 +345,11 @@ impl M1AppView {
             algorithm_policy: SshAlgorithmPolicy::Strict,
         };
 
+        self.pending_asset_id = None;
+        self.inspect(request, cx);
+    }
+
+    fn inspect(&mut self, request: ConnectionRequest, cx: &mut Context<Self>) {
         self.connecting_ssh = true;
         self.pending_host_key = None;
         self.session_status = SessionStatus::HostKeyCheck;
@@ -319,6 +358,7 @@ impl M1AppView {
 
         let core = Arc::clone(&self.core);
         let operation_id = Uuid::new_v4().to_string();
+        let token = operation_id.clone();
         let known_hosts_path = core.known_hosts_path();
         let req_clone = request.clone();
         let core_for_task = Arc::clone(&core);
@@ -326,38 +366,45 @@ impl M1AppView {
             inspect_route_host_key(core_for_task, operation_id, req_clone, known_hosts_path).await
         });
 
+        self.operation = Some((token.clone(), task.abort_handle()));
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
-            let _ = this.update(cx, |view, cx| match outcome {
-                Ok(Ok(inspection)) => {
-                    if inspection.status == HostKeyStatus::Trusted {
-                        let approval = HostKeyApproval {
-                            fingerprint_sha256: inspection.fingerprint_sha256,
-                            action: HostKeyAction::UseTrusted,
-                        };
-                        view.connect_ssh_with_approval(request, approval, cx);
-                    } else {
+            let _ = this.update(cx, |view, cx| {
+                if !view.current(&token) {
+                    return;
+                }
+                view.operation = None;
+                match outcome {
+                    Ok(Ok(inspection)) => {
+                        if inspection.status == HostKeyStatus::Trusted {
+                            let approval = HostKeyApproval {
+                                fingerprint_sha256: inspection.fingerprint_sha256,
+                                action: HostKeyAction::UseTrusted,
+                            };
+                            view.connect_ssh_with_approval(request, approval, cx);
+                        } else {
+                            view.status_message = Some(match inspection.status {
+                                HostKeyStatus::Unknown => {
+                                    "首次连接：请确认服务器主机指纹".to_owned()
+                                }
+                                HostKeyStatus::Changed => "警告：服务器主机指纹已变化！".to_owned(),
+                                HostKeyStatus::Trusted => String::new(),
+                            });
+                            view.pending_host_key = Some((request, inspection));
+                            cx.notify();
+                        }
+                    }
+                    Ok(Err(error)) => {
                         view.connecting_ssh = false;
-                        view.status_message = Some(match inspection.status {
-                            HostKeyStatus::Unknown => "首次连接：请确认服务器主机指纹".to_owned(),
-                            HostKeyStatus::Changed => "警告：服务器主机指纹已变化！".to_owned(),
-                            HostKeyStatus::Trusted => String::new(),
-                        });
-                        view.pending_host_key = Some((request, inspection));
+                        view.session_status = SessionStatus::Failed;
+                        view.status_message = Some(format!("{} ({})", error.message, error.code));
                         cx.notify();
                     }
-                }
-                Ok(Err(error)) => {
-                    view.connecting_ssh = false;
-                    view.session_status = SessionStatus::Failed;
-                    view.status_message = Some(format!("{} ({})", error.message, error.code));
-                    cx.notify();
-                }
-                Err(error) => {
-                    view.connecting_ssh = false;
-                    view.session_status = SessionStatus::Failed;
-                    view.status_message = Some(format!("指纹检查异常: {error}"));
-                    cx.notify();
+                    Err(_) => {
+                        view.connecting_ssh = false;
+                        view.status_message = Some("指纹检查失败".into());
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -375,7 +422,19 @@ impl M1AppView {
         self.connect_ssh_with_approval(request, approval, cx);
     }
 
-    fn cancel_pending_host_key(&mut self, cx: &mut Context<Self>) {
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, task)) = self.operation.take() {
+            task.abort();
+        }
+        self.prompt = None;
+        self.secret_input.update(cx, |field, cx| field.clear(cx));
+        self.pending_asset_id = None;
+        self.show_ssh_bar = false;
+        self.session_status = if self.active_session_id.is_some() {
+            SessionStatus::Connected
+        } else {
+            SessionStatus::Disconnected
+        };
         self.pending_host_key = None;
         self.connecting_ssh = false;
         self.status_message = Some("已取消 SSH 连接".to_owned());
@@ -388,20 +447,14 @@ impl M1AppView {
         approval: HostKeyApproval,
         cx: &mut Context<Self>,
     ) {
-        if let Some(old_id) = self.active_session_id.take() {
-            let _ = self.core.sessions.close(&old_id);
-        }
-        self.terminal.update(cx, |term, cx| {
-            term.clear_terminal(cx);
-        });
         self.connecting_ssh = true;
-        self.session_title = request.name.clone();
         self.session_status = SessionStatus::Authenticating;
         self.status_message = Some("正在建立 SSH 会话...".to_owned());
         cx.notify();
 
         let core = Arc::clone(&self.core);
         let operation_id = Uuid::new_v4().to_string();
+        let token = operation_id.clone();
         let known_hosts_path = core.known_hosts_path();
         let core_for_task = Arc::clone(&core);
         let task = core.spawn(async move {
@@ -415,12 +468,28 @@ impl M1AppView {
             .await
         });
 
+        self.operation = Some((token.clone(), task.abort_handle()));
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |view, cx| {
+                if !view.current(&token) {
+                    if let Ok(Ok(state)) = outcome {
+                        let _ = view.core.sessions.close(&state.id);
+                    }
+                    return;
+                }
+                view.operation = None;
                 view.connecting_ssh = false;
                 match outcome {
                     Ok(Ok(state)) => {
+                        if let Some(old) = view.active_session_id.take() {
+                            let _ = view.core.sessions.close(&old);
+                        }
+                        view.terminal.update(cx, |term, cx| term.clear_terminal(cx));
+                        view.cwd_display = None;
+                        if let Some(id) = view.pending_asset_id.take() {
+                            view.refresh(Some(assets::Change::Connected(id)), cx);
+                        }
                         view.active_session_id = Some(state.id);
                         view.session_title = state.title;
                         view.session_status = state.status;
@@ -485,11 +554,24 @@ impl M1AppView {
     }
 }
 
-impl Render for M1AppView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (status_label, status_color) = self.status_badge();
         let (cols, rows) = self.terminal.read(cx).grid_size();
 
+        let busy = self.connecting_ssh || self.prompt.is_some();
+        if self.prompt.is_some() {
+            window.focus(&self.secret_input.read(cx).focus_handle(cx));
+        } else if busy
+            || (!self.show_ssh_bar
+                && !self
+                    .asset_filter
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window))
+        {
+            window.focus(&self.terminal.read(cx).focus_handle(cx));
+        }
         let header = div()
             .flex()
             .items_center()
@@ -543,7 +625,9 @@ impl Render for M1AppView {
                     .child(
                         Self::action_button(
                             "btn-ssh-toggle",
-                            if self.show_ssh_bar {
+                            if busy {
+                                "取消"
+                            } else if self.show_ssh_bar {
                                 "收起 SSH"
                             } else {
                                 "SSH 直连"
@@ -552,15 +636,19 @@ impl Render for M1AppView {
                         )
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|view, _, _, cx| {
-                                view.show_ssh_bar = !view.show_ssh_bar;
+                            cx.listener(move |view, _, _, cx| {
+                                if view.show_ssh_bar || busy {
+                                    view.cancel(cx);
+                                } else {
+                                    view.show_ssh_bar = true;
+                                }
                                 cx.notify();
                             }),
                         ),
                     ),
             );
 
-        let ssh_bar = self.show_ssh_bar.then(|| {
+        let ssh_bar = (self.show_ssh_bar && !busy).then(|| {
             div()
                 .flex()
                 .items_center()
@@ -575,6 +663,10 @@ impl Render for M1AppView {
                 .child(div().w(px(120.0)).child(self.user_input.clone()))
                 .child(div().w(px(150.0)).child(self.secret_input.clone()))
                 .child(
+                    Self::action_button("save", "保存", false)
+                        .on_click(cx.listener(|v, _, _, cx| v.begin_ssh_inspect(true, cx))),
+                )
+                .child(
                     Self::action_button(
                         "btn-ssh-connect",
                         if self.connecting_ssh {
@@ -586,11 +678,36 @@ impl Render for M1AppView {
                     )
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|view, _, _, cx| view.begin_ssh_inspect(cx)),
+                        cx.listener(|view, _, _, cx| view.begin_ssh_inspect(false, cx)),
                     ),
                 )
         });
 
+        let prompt = self.prompt.as_ref().map(|id| {
+            let name = self
+                .assets
+                .as_ref()
+                .and_then(|a| a.connections.iter().find(|p| &p.id == id))
+                .map(|p| {
+                    format!(
+                        "{} · {}@{}:{}  临时凭据",
+                        p.name, p.username, p.host, p.port
+                    )
+                })
+                .unwrap_or_default();
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .p(px(8.))
+                .text_size(px(12.))
+                .child(div().truncate().child(name))
+                .child(div().w(px(180.)).child(self.secret_input.clone()))
+                .child(
+                    Self::action_button("submit", "连接", true)
+                        .on_click(cx.listener(|v, _, _, cx| v.submit_secret(cx))),
+                )
+        });
         let host_key_banner = self.pending_host_key.as_ref().map(|(_, info)| {
             let is_changed = info.status == HostKeyStatus::Changed;
             let accent_border = if is_changed {
@@ -635,7 +752,7 @@ impl Render for M1AppView {
                         .child(
                             Self::action_button("btn-hk-cancel", "取消", false).on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|view, _, _, cx| view.cancel_pending_host_key(cx)),
+                                cx.listener(|view, _, _, cx| view.cancel(cx)),
                             ),
                         )
                         .child(
@@ -648,6 +765,9 @@ impl Render for M1AppView {
                                 },
                                 !is_changed,
                             )
+                            .when(is_changed, |d| {
+                                d.border_color(theme::danger()).text_color(theme::danger())
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |view, _, _, cx| {
@@ -678,7 +798,7 @@ impl Render for M1AppView {
                 self.status_message
                     .clone()
                     .or_else(|| self.cwd_display.clone().map(|cwd| format!("CWD: {cwd}")))
-                    .unwrap_or_else(|| "就绪 · M1 GPUI + alacritty_terminal 垂直切片".to_owned()),
+                    .unwrap_or_else(|| "就绪".to_owned()),
             )
             .child(format!("{cols}×{rows}"));
 
@@ -688,10 +808,19 @@ impl Render for M1AppView {
             .size_full()
             .bg(theme::bg_app())
             .text_color(theme::text_primary())
+            .capture_key_down(cx.listener(Self::keys))
             .child(header)
+            .children(prompt)
             .children(ssh_bar)
             .children(host_key_banner)
-            .child(div().flex_1().min_h(px(0.0)).child(self.terminal.clone()))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .child(self.sidebar(window, cx))
+                    .child(div().flex_1().min_w(px(0.)).child(self.terminal.clone())),
+            )
             .child(footer)
     }
 }
@@ -716,7 +845,7 @@ fn main() {
             },
             move |window, cx| {
                 let rx = event_rx_opt.take().expect("event receiver already taken");
-                cx.new(|cx| M1AppView::new(core_for_view, rx, window, cx))
+                cx.new(|cx| Workspace::new(core_for_view, rx, window, cx))
             },
         )
         .expect("failed to open TerminalT GPUI window");

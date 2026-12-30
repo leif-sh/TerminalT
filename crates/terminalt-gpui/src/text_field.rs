@@ -15,7 +15,7 @@ pub struct SimpleTextField {
     value: Zeroizing<String>,
     placeholder: SharedString,
     masked: bool,
-    preedit: String,
+    preedit: Zeroizing<String>,
 }
 
 impl SimpleTextField {
@@ -30,7 +30,7 @@ impl SimpleTextField {
             value: Zeroizing::new(initial.to_owned()),
             placeholder: placeholder.into(),
             masked,
-            preedit: String::new(),
+            preedit: Zeroizing::default(),
         }
     }
 
@@ -53,7 +53,9 @@ impl SimpleTextField {
         } else {
             self.value.as_str().to_owned()
         };
-        if !self.preedit.is_empty() {
+        if self.masked {
+            shown.push_str(&"•".repeat(self.preedit.chars().count()));
+        } else if !self.preedit.is_empty() {
             shown.push_str(&self.preedit);
         }
         (shown, false)
@@ -113,7 +115,7 @@ impl EntityInputHandler for SimpleTextField {
     ) -> Option<String> {
         let end = self.preedit.encode_utf16().count();
         adjusted_range.replace(0..end);
-        Some(self.preedit.clone())
+        Some(self.preedit.to_string())
     }
 
     fn selected_text_range(
