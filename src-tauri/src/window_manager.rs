@@ -156,6 +156,7 @@ pub fn detach_tab(
         .inner_size(1080.0, 700.0)
         .min_inner_size(800.0, 600.0)
         .resizable(true)
+        .decorations(false)
         .build()
         .map_err(|error| {
             let _ = registry.remove_on_close(&label);

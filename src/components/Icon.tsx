@@ -23,6 +23,9 @@ export type IconName =
   | 'box'
   | 'log'
   | 'download'
+  | 'minimize'
+  | 'maximize'
+  | 'restore'
 
 const paths: Record<IconName, ReactNode> = {
   connection: <><path d="M9.5 14.5l5-5"/><path d="M7 17a3 3 0 010-4.24l2-2a3 3 0 014.24 0"/><path d="M17 7a3 3 0 010 4.24l-2 2a3 3 0 01-4.24 0"/></>,
@@ -47,6 +50,9 @@ const paths: Record<IconName, ReactNode> = {
   box: <><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></>,
   log: <><path d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8l-5-5z"/><path d="M14 3v5h5M9 13h6M9 17h4"/></>,
   download: <><path d="M12 4v11M8 11l4 4 4-4"/><path d="M5 19h14"/></>,
+  minimize: <path d="M5 12h14"/>,
+  maximize: <rect x="5" y="5" width="14" height="14" rx="1"/>,
+  restore: <><rect x="5" y="8" width="11" height="11" rx="1"/><path d="M8 8V6a1 1 0 011-1h9a1 1 0 011 1v9a1 1 0 01-1 1h-2"/></>,
 }
 
 export function Icon({ name, ...props }: SVGProps<SVGSVGElement> & { name: IconName }) {

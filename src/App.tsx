@@ -1,6 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import './App.css'
 import { Icon } from './components/Icon'
+import { TitleBar } from './components/TitleBar'
 import { DropdownMenu, MenuDivider, MenuItem, MenuSection } from './components/DropdownMenu'
 import { useDialog } from './components/dialogContext'
 import { useSessionController } from './features/sessions/useSessionController'
@@ -80,6 +81,7 @@ function App() {
   const [terminalSettings, setTerminalSettings] = useState(readTerminalSettings)
   const [settingsError, setSettingsError] = useState<string>()
   const [chromeDrawerOpen, setChromeDrawerOpen] = useState(false)
+  const [windowMaximized, setWindowMaximized] = useState(false)
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
   const [identityModalOpen, setIdentityModalOpen] = useState(false)
   const [sshKeyModalOpen, setSshKeyModalOpen] = useState(false)
@@ -811,7 +813,13 @@ function App() {
 
   if (isDetachedWindow) {
     return (
-      <main className={`app-shell detached-shell${fullscreen ? ' fullscreen-focus' : ''}`}>
+      <main className={`app-shell detached-shell${windowMaximized ? ' window-maximized' : ''}${fullscreen ? ' fullscreen-focus' : ''}`}>
+        <TitleBar
+          detachedTitle={workspace.activeTab?.title ?? tr('detachedWindowBadge')}
+          commandPaletteShortcut={terminalSettings.shortcuts.commandPalette}
+          onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+          onMaximizedChange={setWindowMaximized}
+        />
         <section className="application-area detached-area">
           <WorkspaceView
             tabs={workspace.snapshot.tabs}
@@ -877,78 +885,25 @@ function App() {
   }
 
   return (
-    <main className={`app-shell${immersiveWorkspace ? ' immersive-workspace' : ''}${chromeDrawerOpen ? ' chrome-drawer-open' : ''}${fullscreen ? ' fullscreen-focus' : ''}`}>
+    <main className={`app-shell${immersiveWorkspace ? ' immersive-workspace' : ''}${chromeDrawerOpen ? ' chrome-drawer-open' : ''}${windowMaximized ? ' window-maximized' : ''}${fullscreen ? ' fullscreen-focus' : ''}`}>
+      <TitleBar
+        view={view}
+        onSelectView={(nextView) => {
+          setChromeDrawerOpen(false)
+          setView(nextView)
+        }}
+        connectedSessionCount={connectedSessionCount}
+        commandPaletteShortcut={terminalSettings.shortcuts.commandPalette}
+        onOpenCommandPalette={() => {
+          setChromeDrawerOpen(false)
+          setCommandPaletteOpen(true)
+        }}
+        healthStatus={healthError ? 'error' : health ? 'ready' : 'checking'}
+        healthLabel={healthError ?? (health ? t('healthReady') : t('healthChecking'))}
+        appVersion={health?.appVersion}
+        onMaximizedChange={setWindowMaximized}
+      />
       {immersiveWorkspace && chromeDrawerOpen && <button className="chrome-drawer-backdrop" type="button" aria-label="关闭导航菜单" onClick={() => setChromeDrawerOpen(false)} />}
-      <nav className="primary-nav" aria-label="主导航">
-        <div className="brand" aria-label={t('appName')}>
-          <span className="brand-mark"><span /><span /><span /></span>
-          <span>{t('appName')}</span>
-        </div>
-
-        <div className="nav-items">
-          <button
-            className={view === 'connections' ? 'nav-item active' : 'nav-item'}
-            type="button"
-            onClick={() => setView('connections')}
-            aria-current={view === 'connections' ? 'page' : undefined}
-          >
-            <Icon name="terminal" />
-            <span className="nav-label">{tr('workspaceNav')}</span>
-            {connectedSessionCount > 0 && (
-              <span
-                className="nav-badge"
-                aria-label={`${connectedSessionCount} ${tr('activeSessionsCount')}`}
-              >
-                {connectedSessionCount}
-              </span>
-            )}
-          </button>
-          <button
-            className={view === 'tunnels' ? 'nav-item active' : 'nav-item'}
-            type="button"
-            onClick={() => { setChromeDrawerOpen(false); setView('tunnels') }}
-            aria-current={view === 'tunnels' ? 'page' : undefined}
-          >
-            <Icon name="tunnel" />
-            <span className="nav-label">{tr('tunnels')}</span>
-          </button>
-          <button
-            className={view === 'settings' ? 'nav-item active' : 'nav-item'}
-            type="button"
-            onClick={() => { setChromeDrawerOpen(false); setView('settings') }}
-            aria-current={view === 'settings' ? 'page' : undefined}
-          >
-            <Icon name="settings" />
-            <span className="nav-label">{t('settings')}</span>
-          </button>
-        </div>
-
-        <button
-          className="nav-palette-trigger"
-          type="button"
-          onClick={() => { setChromeDrawerOpen(false); setCommandPaletteOpen(true) }}
-          title={`${tr('commandPaletteShort')} (${terminalSettings.shortcuts.commandPalette})`}
-          aria-label={tr('commandPaletteLabel')}
-        >
-          <Icon name="command" />
-          <span className="nav-palette-label">{tr('commandPaletteShort')}</span>
-          <kbd>{terminalSettings.shortcuts.commandPalette}</kbd>
-        </button>
-
-        <div className="nav-footer">
-          <div className="nav-version-row">
-            <span className="phase-chip">
-              {health?.appVersion && health.appVersion !== 'browser-preview'
-                ? `v${health.appVersion}`
-                : t('healthUnavailable')}
-            </span>
-          </div>
-          <div className="health-row">
-            <span className={`health-dot ${healthError ? 'error' : health ? 'ready' : ''}`} />
-            <span>{healthError ?? (health ? t('healthReady') : t('healthChecking'))}</span>
-          </div>
-        </div>
-      </nav>
 
       <section className="application-area">
         {view === 'connections' ? (

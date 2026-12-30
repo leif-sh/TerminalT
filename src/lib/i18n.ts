@@ -166,6 +166,11 @@ const zhCN = {
   importSshConfigShort: '导入 SSH Config',
   newSshHost: '新建 SSH 主机',
   activeSessionsCount: '个活动会话',
+  windowMinimize: '最小化',
+  windowMaximize: '最大化',
+  windowRestore: '向下还原',
+  windowClose: '关闭窗口',
+  mainNavigation: '主导航',
 } as const
 
 export type MessageKey = keyof typeof zhCN
@@ -334,6 +339,11 @@ const enUS: Record<MessageKey, string> = {
   importSshConfigShort: 'Import SSH Config',
   newSshHost: 'New SSH Host',
   activeSessionsCount: 'active sessions',
+  windowMinimize: 'Minimize',
+  windowMaximize: 'Maximize',
+  windowRestore: 'Restore',
+  windowClose: 'Close',
+  mainNavigation: 'Main Navigation',
 }
 
 const enErrorMessages: Record<string, string> = {
