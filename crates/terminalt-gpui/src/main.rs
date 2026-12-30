@@ -1,5 +1,6 @@
 mod assets;
 mod bridge;
+mod interactive;
 mod text_field;
 mod theme;
 
@@ -42,6 +43,8 @@ struct Workspace {
     port_input: Entity<SimpleTextField>,
     user_input: Entity<SimpleTextField>,
     secret_input: Entity<SimpleTextField>,
+    challenge: Option<interactive::Challenge>,
+    interactive: bool,
     pending_host_key: Option<(ConnectionRequest, HostKeyInspection)>,
     pending_asset_id: Option<String>,
     connecting_ssh: bool,
@@ -118,6 +121,8 @@ impl Workspace {
             port_input,
             user_input,
             secret_input,
+            challenge: None,
+            interactive: false,
             pending_host_key: None,
             pending_asset_id: None,
             connecting_ssh: false,
@@ -191,6 +196,10 @@ impl Workspace {
                         }
                         cx.notify();
                     }
+                }
+                CoreEvent::AuthenticationPrompt(payload) if self.current(&payload.operation_id) => {
+                    self.challenge = Some(interactive::Challenge::new(payload, cx));
+                    cx.notify();
                 }
                 CoreEvent::ConnectionProgress(payload) => {
                     if self.current(&payload.operation_id) {
@@ -305,10 +314,15 @@ impl Workspace {
             }
         };
         let username = self.user_input.read(cx).value().trim().to_owned();
+        let auth_type = if self.interactive {
+            AuthType::KeyboardInteractive
+        } else {
+            AuthType::Password
+        };
         if save {
             self.refresh(
                 Some(assets::Change::Save(Box::new(assets::profile(
-                    host, port, username,
+                    host, port, username, auth_type,
                 )))),
                 cx,
             );
@@ -323,8 +337,8 @@ impl Workspace {
             host,
             port,
             username,
-            auth_type: AuthType::Password,
-            password: (!secret.is_empty()).then_some(secret),
+            auth_type,
+            password: (!self.interactive && !secret.is_empty()).then_some(secret),
             private_key_path: None,
             certificate_path: None,
             private_key_passphrase: None,
@@ -373,6 +387,7 @@ impl Workspace {
                 if !view.current(&token) {
                     return;
                 }
+                view.challenge = None;
                 view.operation = None;
                 match outcome {
                     Ok(Ok(inspection)) => {
@@ -423,7 +438,9 @@ impl Workspace {
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
-        if let Some((_, task)) = self.operation.take() {
+        self.challenge = None;
+        if let Some((id, task)) = self.operation.take() {
+            let _ = self.core.auth_broker.cancel_operation(&id);
             task.abort();
         }
         self.prompt = None;
@@ -478,6 +495,7 @@ impl Workspace {
                     }
                     return;
                 }
+                view.challenge = None;
                 view.operation = None;
                 view.connecting_ssh = false;
                 match outcome {
@@ -556,6 +574,9 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(challenge) = &self.challenge {
+            return challenge.dialog(window, cx);
+        }
         let (status_label, status_color) = self.status_badge();
         let (cols, rows) = self.terminal.read(cx).grid_size();
 
@@ -658,10 +679,20 @@ impl Render for Workspace {
                 .bg(theme::bg_elevated())
                 .border_b_1()
                 .border_color(theme::border_subtle())
-                .child(div().w(px(170.0)).child(self.host_input.clone()))
+                .child(div().w(px(145.0)).child(self.host_input.clone()))
                 .child(div().w(px(72.0)).child(self.port_input.clone()))
-                .child(div().w(px(120.0)).child(self.user_input.clone()))
-                .child(div().w(px(150.0)).child(self.secret_input.clone()))
+                .child(div().w(px(100.0)).child(self.user_input.clone()))
+                .child(
+                    Self::action_button("password", "密码", !self.interactive)
+                        .on_click(cx.listener(|v, _, w, cx| v.mode(false, w, cx))),
+                )
+                .child(
+                    Self::action_button("interactive", "交互", self.interactive)
+                        .on_click(cx.listener(|v, _, w, cx| v.mode(true, w, cx))),
+                )
+                .when(!self.interactive, |d| {
+                    d.child(div().w(px(130.0)).child(self.secret_input.clone()))
+                })
                 .child(
                     Self::action_button("save", "保存", false)
                         .on_click(cx.listener(|v, _, _, cx| v.begin_ssh_inspect(true, cx))),

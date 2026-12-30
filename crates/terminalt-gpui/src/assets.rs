@@ -11,14 +11,19 @@ pub(super) enum Change {
     Connected(String),
 }
 
-pub(super) fn profile(host: String, port: u16, username: String) -> SaveConnectionRequest {
+pub(super) fn profile(
+    host: String,
+    port: u16,
+    username: String,
+    auth_type: AuthType,
+) -> SaveConnectionRequest {
     SaveConnectionRequest {
         id: None,
         name: format!("{username}@{host}:{port}"),
         host,
         port,
         username,
-        auth_type: AuthType::Password,
+        auth_type,
         secret: None,
         remember_credential: false,
         private_key_path: None,
@@ -52,13 +57,6 @@ fn resolve(
     let mut target = route
         .pop()
         .ok_or_else(|| AppError::validation("未找到连接目标"))?;
-    if target.auth_type == AuthType::KeyboardInteractive
-        || route
-            .iter()
-            .any(|hop| hop.auth_type == AuthType::KeyboardInteractive)
-    {
-        return Err(AppError::validation("当前窗口暂不支持交互式认证"));
-    }
     if !route.is_empty() {
         let known = core.known_hosts.list()?;
         for connection in route {
@@ -239,8 +237,18 @@ impl Workspace {
                 self.show_ssh_bar = true;
                 w.focus(&fields[0].read(cx).focus_handle(cx));
             }
+            "i" if self.show_ssh_bar
+                && focused.is_some()
+                && k.modifiers.control
+                && k.modifiers.shift =>
+            {
+                self.mode(!self.interactive, w, cx)
+            }
             "tab" if self.show_ssh_bar && focused.is_some() => {
-                let i = (focused.unwrap_or_default() + if k.modifiers.shift { 3 } else { 1 }) % 4;
+                let count = if self.interactive { 3 } else { 4 };
+                let i = (focused.unwrap_or_default()
+                    + if k.modifiers.shift { count - 1 } else { 1 })
+                    % count;
                 w.focus(&fields[i].read(cx).focus_handle(cx));
             }
             "enter" if focused.is_some() && self.show_ssh_bar => self.begin_ssh_inspect(false, cx),
@@ -406,7 +414,12 @@ mod tests {
         let (core, _rx) = bridge.start_core_services(dir.path().into(), dir.path().into());
         let p = core
             .assets
-            .save_connection(profile("example.test".into(), 2222, "dev".into()))
+            .save_connection(profile(
+                "example.test".into(),
+                2222,
+                "dev".into(),
+                AuthType::Password,
+            ))
             .unwrap();
         assert!(p.credential_ref.is_none());
         assert!(matches!(resolve(&core,&p.id,None),Err(e) if e.code=="CREDENTIAL-MISSING"));
@@ -433,9 +446,29 @@ mod tests {
         let (core, _rx) = bridge.start_core_services(dir.path().into(), dir.path().into());
         assert!(
             core.assets
-                .save_connection(profile(String::new(), 0, "dev".into()))
+                .save_connection(profile(String::new(), 0, "dev".into(), AuthType::Password))
                 .is_err()
         );
         assert!(core.assets.snapshot().unwrap().connections.is_empty());
+    }
+
+    #[test]
+    fn interactive_profile_resolves_without_a_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = TokioBridge::new().unwrap();
+        let (core, _rx) = bridge.start_core_services(dir.path().into(), dir.path().into());
+        let saved = core
+            .assets
+            .save_connection(profile(
+                "example.test".into(),
+                22,
+                "dev".into(),
+                AuthType::KeyboardInteractive,
+            ))
+            .unwrap();
+        let mut request = resolve(&core, &saved.id, None).unwrap();
+        request.validate().unwrap();
+        assert_eq!(request.auth_type, AuthType::KeyboardInteractive);
+        assert!(request.password.is_none() && saved.credential_ref.is_none());
     }
 }
