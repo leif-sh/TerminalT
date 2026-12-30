@@ -5,7 +5,9 @@ mod dpi_tests;
 mod interactive;
 #[cfg(test)]
 mod keyboard_tests;
+mod tabs;
 mod text_field;
+use tabs::Tab;
 mod theme;
 mod tree;
 
@@ -35,14 +37,13 @@ const MAX_EVENT_BATCH: usize = 128;
 
 struct Workspace {
     core: Arc<CoreServices>,
-    terminal: Entity<TerminalView>,
-    _terminal_sub: Subscription,
-    active_session_id: Option<String>,
-    session_title: String,
-    session_status: SessionStatus,
+    tabs: Vec<Tab>,
+    index: usize,
+    empty: bool,
+    tab_scroll: gpui::ScrollHandle,
     status_message: Option<String>,
     detected_shells: Vec<DetectedLocalShell>,
-    cwd_display: Option<String>,
+
     show_ssh_bar: bool,
     host_input: Entity<SimpleTextField>,
     port_input: Entity<SimpleTextField>,
@@ -73,11 +74,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let terminal = cx.new(TerminalView::new);
-        let focus = terminal.read(cx).focus_handle(cx);
-        window.focus(&focus);
-
-        let terminal_sub = cx.subscribe(&terminal, Self::on_terminal_event);
+        let tab = Tab::new(cx);
+        window.focus(&tab.terminal.read(cx).focus_handle(cx));
         let detected_shells = detect_local_shells();
 
         let host_input = cx.new(|cx| SimpleTextField::new("127.0.0.1", "主机地址", false, cx));
@@ -115,14 +113,13 @@ impl Workspace {
 
         let mut view = Self {
             core,
-            terminal,
-            _terminal_sub: terminal_sub,
-            active_session_id: None,
-            session_title: "本地终端".to_owned(),
-            session_status: SessionStatus::Disconnected,
+            tabs: vec![tab],
+            index: 0,
+            empty: true,
+            tab_scroll: gpui::ScrollHandle::new(),
             status_message: None,
             detected_shells,
-            cwd_display: None,
+
             show_ssh_bar: false,
             host_input,
             port_input,
@@ -152,55 +149,69 @@ impl Workspace {
 
     fn on_terminal_event(
         &mut self,
-        _emitter: Entity<TerminalView>,
+        emitter: Entity<TerminalView>,
         event: &TerminalViewEvent,
         cx: &mut Context<Self>,
     ) {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.terminal == emitter) else {
+            return;
+        };
         match event {
             TerminalViewEvent::Input(bytes) => {
-                if let Some(session_id) = self.active_session_id.as_deref()
+                if let Some(session_id) = tab.id.as_deref()
                     && let Err(error) = self.core.sessions.write_data(session_id, bytes.clone())
                 {
-                    self.status_message = Some(format!("写入失败: {}", error.message));
+                    tab.message = Some(format!("写入失败: {}", error.message));
                     cx.notify();
                 }
             }
             TerminalViewEvent::Resize { columns, rows } => {
-                if let Some(session_id) = self.active_session_id.as_deref() {
+                if let Some(session_id) = tab.id.as_deref() {
                     let _ = self.core.sessions.resize(session_id, *columns, *rows);
                 }
             }
             TerminalViewEvent::TitleChanged(title) => {
                 if !title.is_empty() {
-                    self.session_title = title.clone();
+                    tab.title = title.clone();
                     cx.notify();
                 }
             }
             TerminalViewEvent::CwdChanged(cwd) => {
-                self.cwd_display = Some(cwd.clone());
+                tab.cwd = Some(cwd.clone());
                 cx.notify();
             }
         }
     }
 
     fn handle_core_events(&mut self, events: Vec<CoreEvent>, cx: &mut Context<Self>) {
-        let mut merged_output = Vec::new();
+        let mut merged_output = std::collections::HashMap::<usize, Vec<u8>>::new();
         for event in events {
             match event {
                 CoreEvent::SessionOutput(payload) => {
-                    if self.active_session_id.as_deref() == Some(payload.session_id.as_str()) {
-                        merged_output.extend_from_slice(&payload.data);
+                    if let Some(i) = self
+                        .tabs
+                        .iter()
+                        .position(|tab| tab.id.as_ref() == Some(&payload.session_id))
+                    {
+                        merged_output
+                            .entry(i)
+                            .or_default()
+                            .extend_from_slice(&payload.data);
                     }
                 }
                 CoreEvent::SessionStatus(payload) => {
-                    if self.active_session_id.as_deref() == Some(payload.session_id.as_str()) {
-                        self.session_status = payload.status;
-                        self.status_message = payload.message;
+                    if let Some(tab) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.id.as_ref() == Some(&payload.session_id))
+                    {
+                        tab.status = payload.status;
+                        tab.message = payload.message;
                         if matches!(
                             payload.status,
                             SessionStatus::Disconnected | SessionStatus::Failed
                         ) {
-                            self.active_session_id = None;
+                            tab.id = None;
                         }
                         cx.notify();
                     }
@@ -211,7 +222,6 @@ impl Workspace {
                 }
                 CoreEvent::ConnectionProgress(payload) => {
                     if self.current(&payload.operation_id) {
-                        self.session_status = payload.status;
                         self.status_message = Some(payload.message);
                         cx.notify();
                     }
@@ -219,20 +229,21 @@ impl Workspace {
                 _ => {}
             }
         }
-        if !merged_output.is_empty() {
-            self.terminal.update(cx, |term, cx| {
+        for (i, merged_output) in merged_output {
+            self.tabs[i].terminal.update(cx, |term, cx| {
                 term.feed_bytes(&merged_output, cx);
             });
         }
     }
 
     fn launch_local_shell(&mut self, shell_id: Option<String>, cx: &mut Context<Self>) {
-        if let Some(old_id) = self.active_session_id.take() {
-            let _ = self.core.sessions.close(&old_id);
+        if self.connecting_ssh || self.prompt.is_some() {
+            return;
         }
         self.cancel(cx);
-        self.cwd_display = None;
-
+        self.open_tab(cx);
+        let tab = &mut self.tabs[self.index];
+        let key = tab.terminal.entity_id();
         let selected = shell_id
             .and_then(|id| {
                 self.detected_shells
@@ -242,9 +253,9 @@ impl Workspace {
             })
             .or_else(|| self.detected_shells.iter().find(|s| s.available).cloned());
 
-        let (columns, rows) = self.terminal.read(cx).grid_size();
+        let (columns, rows) = tab.terminal.read(cx).grid_size();
         let request = if let Some(shell) = selected {
-            self.session_title = shell.name.clone();
+            tab.title = shell.name.clone();
             StartLocalSessionRequest {
                 profile_id: None,
                 title: Some(shell.name),
@@ -256,7 +267,7 @@ impl Workspace {
                 rows,
             }
         } else {
-            self.session_title = "默认本地终端".to_owned();
+            tab.title = "默认本地终端".to_owned();
             StartLocalSessionRequest {
                 profile_id: None,
                 title: None,
@@ -269,11 +280,11 @@ impl Workspace {
             }
         };
 
-        self.terminal.update(cx, |term, cx| {
+        tab.terminal.update(cx, |term, cx| {
             term.clear_terminal(cx);
         });
-        self.session_status = SessionStatus::Connecting;
-        self.status_message = Some("正在启动本地 ConPTY 终端...".to_owned());
+        tab.status = SessionStatus::Connecting;
+        tab.message = Some("正在启动本地 ConPTY 终端...".to_owned());
         cx.notify();
 
         let core = Arc::clone(&self.core);
@@ -284,23 +295,28 @@ impl Workspace {
 
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
-            let _ = this.update(cx, |view, cx| match outcome {
-                Ok(Ok(state)) => {
-                    view.active_session_id = Some(state.id);
-                    view.session_title = state.title;
-                    view.session_status = state.status;
-                    view.status_message = None;
-                    cx.notify();
-                }
-                Ok(Err(error)) => {
-                    view.session_status = SessionStatus::Failed;
-                    view.status_message = Some(format!("{} ({})", error.message, error.code));
-                    cx.notify();
-                }
-                Err(error) => {
-                    view.session_status = SessionStatus::Failed;
-                    view.status_message = Some(format!("启动任务异常: {error}"));
-                    cx.notify();
+            let _ = this.update(cx, |view, cx| {
+                let Some(tab) = view.tabs.iter_mut().find(|t| t.terminal.entity_id() == key) else {
+                    if let Ok(Ok(s)) = outcome {
+                        let _ = view.core.sessions.close(&s.id);
+                    }
+                    return;
+                };
+                match outcome {
+                    Ok(Ok(state)) => {
+                        tab.attach(state);
+                        cx.notify();
+                    }
+                    Ok(Err(error)) => {
+                        tab.status = SessionStatus::Failed;
+                        tab.message = Some(format!("{} ({})", error.message, error.code));
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        tab.status = SessionStatus::Failed;
+                        tab.message = Some(format!("启动任务异常: {error}"));
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -339,7 +355,7 @@ impl Workspace {
         let secret = self.secret_input.read(cx).value();
         self.secret_input.update(cx, |field, cx| field.clear(cx));
 
-        let (columns, rows) = self.terminal.read(cx).grid_size();
+        let (columns, rows) = self.active().terminal.read(cx).grid_size();
         let request = ConnectionRequest {
             name: format!("{username}@{host}:{port}"),
             host,
@@ -374,7 +390,7 @@ impl Workspace {
     fn inspect(&mut self, request: ConnectionRequest, cx: &mut Context<Self>) {
         self.connecting_ssh = true;
         self.pending_host_key = None;
-        self.session_status = SessionStatus::HostKeyCheck;
+
         self.status_message = Some("正在校验服务器主机指纹...".to_owned());
         cx.notify();
 
@@ -419,7 +435,7 @@ impl Workspace {
                     }
                     Ok(Err(error)) => {
                         view.connecting_ssh = false;
-                        view.session_status = SessionStatus::Failed;
+
                         view.status_message = Some(format!("{} ({})", error.message, error.code));
                         cx.notify();
                     }
@@ -455,11 +471,6 @@ impl Workspace {
         self.secret_input.update(cx, |field, cx| field.clear(cx));
         self.pending_asset_id = None;
         self.show_ssh_bar = false;
-        self.session_status = if self.active_session_id.is_some() {
-            SessionStatus::Connected
-        } else {
-            SessionStatus::Disconnected
-        };
         self.pending_host_key = None;
         self.connecting_ssh = false;
         self.status_message = Some("已取消 SSH 连接".to_owned());
@@ -473,7 +484,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.connecting_ssh = true;
-        self.session_status = SessionStatus::Authenticating;
+
         self.status_message = Some("正在建立 SSH 会话...".to_owned());
         cx.notify();
 
@@ -508,28 +519,20 @@ impl Workspace {
                 view.connecting_ssh = false;
                 match outcome {
                     Ok(Ok(state)) => {
-                        if let Some(old) = view.active_session_id.take() {
-                            let _ = view.core.sessions.close(&old);
-                        }
-                        view.terminal.update(cx, |term, cx| term.clear_terminal(cx));
-                        view.cwd_display = None;
+                        view.open_tab(cx);
+                        view.tabs[view.index].attach(state);
                         if let Some(id) = view.pending_asset_id.take() {
                             view.refresh(Some(assets::Change::Connected(id)), cx);
                         }
-                        view.active_session_id = Some(state.id);
-                        view.session_title = state.title;
-                        view.session_status = state.status;
                         view.status_message = None;
                         view.show_ssh_bar = false;
                         cx.notify();
                     }
                     Ok(Err(error)) => {
-                        view.session_status = SessionStatus::Failed;
                         view.status_message = Some(format!("{} ({})", error.message, error.code));
                         cx.notify();
                     }
                     Err(error) => {
-                        view.session_status = SessionStatus::Failed;
                         view.status_message = Some(format!("SSH 连接任务异常: {error}"));
                         cx.notify();
                     }
@@ -540,7 +543,7 @@ impl Workspace {
     }
 
     fn status_badge(&self) -> (&'static str, gpui::Hsla) {
-        match self.session_status {
+        match self.active().status {
             SessionStatus::Connected => ("已连接", theme::success()),
             SessionStatus::Connecting => ("连接中", theme::accent_bright()),
             SessionStatus::HostKeyCheck => ("指纹校验", theme::warning()),
@@ -589,7 +592,7 @@ impl Render for Workspace {
             return challenge.dialog(window, cx);
         }
         let (status_label, status_color) = self.status_badge();
-        let (cols, rows) = self.terminal.read(cx).grid_size();
+        let (cols, rows) = self.active().terminal.read(cx).grid_size();
 
         let busy = self.connecting_ssh || self.prompt.is_some();
         if self.prompt.is_some() {
@@ -602,7 +605,7 @@ impl Render for Workspace {
                     .focus_handle(cx)
                     .is_focused(window))
         {
-            window.focus(&self.terminal.read(cx).focus_handle(cx));
+            window.focus(&self.active().terminal.read(cx).focus_handle(cx));
         }
         let header = div()
             .flex()
@@ -640,7 +643,7 @@ impl Render for Workspace {
                         div()
                             .text_size(px(12.0))
                             .text_color(theme::text_secondary())
-                            .child(self.session_title.clone()),
+                            .child(self.active().title.clone()),
                     ),
             )
             .child(
@@ -649,7 +652,7 @@ impl Render for Workspace {
                     .items_center()
                     .gap(px(8.0))
                     .child(
-                        Self::action_button("btn-local", "重开本地终端", false).on_mouse_down(
+                        Self::action_button("btn-local", "新建本地终端", false).on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|view, _, _, cx| view.launch_local_shell(None, cx)),
                         ),
@@ -839,7 +842,8 @@ impl Render for Workspace {
             .child(
                 self.status_message
                     .clone()
-                    .or_else(|| self.cwd_display.clone().map(|cwd| format!("CWD: {cwd}")))
+                    .or_else(|| self.active().message.clone())
+                    .or_else(|| self.active().cwd.clone().map(|cwd| format!("CWD: {cwd}")))
                     .unwrap_or_else(|| "就绪".to_owned()),
             )
             .child(format!("{cols}×{rows}"));
@@ -861,7 +865,20 @@ impl Render for Workspace {
                     .flex_1()
                     .min_h(px(0.0))
                     .child(self.sidebar(window, cx))
-                    .child(div().flex_1().min_w(px(0.)).child(self.terminal.clone())),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(self.tab_bar(cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h(px(0.))
+                                    .child(self.active().terminal.clone()),
+                            ),
+                    ),
             )
             .child(footer)
     }

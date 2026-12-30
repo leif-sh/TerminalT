@@ -167,7 +167,8 @@ impl Workspace {
                 view.connecting_ssh = false;
                 match result {
                     Ok(Ok(mut request)) => {
-                        (request.columns, request.rows) = view.terminal.read(cx).grid_size();
+                        (request.columns, request.rows) =
+                            view.active().terminal.read(cx).grid_size();
                         view.pending_asset_id = Some(id);
                         view.inspect(request, cx);
                     }
@@ -224,6 +225,9 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.tab_keys(event, w, cx) {
+            return;
+        }
         let k = &event.keystroke;
         let search = self.asset_filter.read(cx).focus_handle(cx);
         let fields = [
@@ -243,7 +247,7 @@ impl Workspace {
                     || search.is_focused(w) =>
             {
                 self.cancel(cx);
-                w.focus(&self.terminal.read(cx).focus_handle(cx));
+                w.focus(&self.active().terminal.read(cx).focus_handle(cx));
             }
             "enter" if self.pending_host_key.is_some() && k.modifiers.control && !event.is_held => {
                 if self

@@ -153,6 +153,7 @@ fn keyboard_flow(cx: &mut gpui::TestAppContext) {
     cx.update(|w, cx| {
         assert!(
             view.read(cx)
+                .active()
                 .terminal
                 .read(cx)
                 .focus_handle(cx)
@@ -160,6 +161,12 @@ fn keyboard_flow(cx: &mut gpui::TestAppContext) {
         )
     });
     let (port, listener) = bridge.runtime.block_on(listen());
+    #[cfg(windows)]
+    let local = {
+        cx.simulate_keystrokes("ctrl-shift-t");
+        wait_for(cx, &view, |v| v.active().id.is_some());
+        cx.update(|_, cx| view.read(cx).active().id.clone().unwrap())
+    };
     cx.simulate_keystrokes("ctrl-shift-n tab backspace backspace");
     cx.simulate_input(&port.to_string());
     for cancel in [true, false] {
@@ -180,16 +187,17 @@ fn keyboard_flow(cx: &mut gpui::TestAppContext) {
             cx.update(|w, cx| {
                 let v = view.read(cx);
                 assert!(v.operation.is_none() && v.challenge.is_none());
-                assert!(v.terminal.read(cx).focus_handle(cx).is_focused(w));
+                assert!(v.active().terminal.read(cx).focus_handle(cx).is_focused(w));
             });
             assert!(core.known_hosts.list().unwrap().is_empty());
         } else {
             cx.simulate_input("42");
             cx.simulate_keystrokes("enter");
-            wait_for(cx, &view, |v| v.active_session_id.is_some());
+            wait_for(cx, &view, |v| !v.connecting_ssh && v.active().id.is_some());
             cx.update(|w, cx| {
                 assert!(
                     view.read(cx)
+                        .active()
                         .terminal
                         .read(cx)
                         .focus_handle(cx)
@@ -198,6 +206,55 @@ fn keyboard_flow(cx: &mut gpui::TestAppContext) {
             });
             assert_eq!(core.known_hosts.list().unwrap().len(), 1);
         }
+    }
+    #[cfg(windows)]
+    {
+        let ssh = cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(v.tabs.len(), 2);
+            v.active().id.clone().unwrap()
+        });
+        assert_ne!(local, ssh);
+        cx.simulate_keystrokes("ctrl-tab");
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                assert_eq!(v.active().id.as_ref(), Some(&local));
+                assert!(v.active().terminal.read(cx).focus_handle(cx).is_focused(w));
+                v.handle_core_events(
+                    vec![CoreEvent::SessionOutput(
+                        terminalt_core::models::SessionOutputPayload {
+                            session_id: ssh.clone(),
+                            data: b"background-marker".to_vec(),
+                        },
+                    )],
+                    cx,
+                );
+                assert!(
+                    !v.active()
+                        .terminal
+                        .read(cx)
+                        .export_scrollback_text()
+                        .contains("background-marker")
+                );
+            })
+        });
+        cx.simulate_keystrokes("ctrl-shift-tab");
+        cx.update(|_, cx| {
+            assert!(
+                view.read(cx)
+                    .active()
+                    .terminal
+                    .read(cx)
+                    .export_scrollback_text()
+                    .contains("background-marker")
+            )
+        });
+        cx.simulate_keystrokes("ctrl-shift-w");
+        assert!(!core.sessions.contains(&ssh).unwrap());
+        assert!(core.sessions.contains(&local).unwrap());
+        cx.simulate_keystrokes("ctrl-shift-w");
+        assert!(!core.sessions.contains(&local).unwrap());
+        cx.update(|_, cx| assert!(view.read(cx).empty));
     }
     listener.abort();
     bridge

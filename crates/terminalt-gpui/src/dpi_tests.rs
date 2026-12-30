@@ -73,9 +73,9 @@ fn native_dpi_flow() {
                             let expected = match key {
                                 "ctrl-shift-n" => v.host_input.read(cx).focus_handle(cx),
                                 "tab" => v.port_input.read(cx).focus_handle(cx),
-                                _ => v.terminal.read(cx).focus_handle(cx),
+                                _ => v.active().terminal.read(cx).focus_handle(cx),
                             };
-                            let grid = v.terminal.read(cx).grid_size();
+                            let grid = v.active().terminal.read(cx).grid_size();
                             eprintln!(
                                 "{dpi} {key} scale={} viewport={:?} grid={grid:?}",
                                 w.scale_factor(),
