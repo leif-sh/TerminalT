@@ -503,6 +503,38 @@ impl AssetStore {
         Ok(profile)
     }
 
+    pub fn update_connection_metadata(
+        &self,
+        id: &str,
+        name: &str,
+        note: &str,
+        group_id: &str,
+    ) -> Result<(), AppError> {
+        let name = name.trim();
+        let note = note.trim();
+        if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+            return Err(AppError::validation("连接名称须为 1～64 个可显示字符"));
+        }
+        if note.chars().count() > 500 || note.contains('\0') {
+            return Err(AppError::validation("备注最多 500 个字符且不能包含空字符"));
+        }
+        let _guard = self.lock()?;
+        let mut document = self.read_document()?;
+        if !document.groups.iter().any(|group| group.id == group_id) {
+            return Err(AppError::asset_not_found("group", group_id));
+        }
+        let profile = document
+            .connections
+            .iter_mut()
+            .find(|item| item.id == id)
+            .ok_or_else(|| AppError::asset_not_found("connection", id))?;
+        profile.name = name.to_owned();
+        profile.note = (!note.is_empty()).then(|| note.to_owned());
+        profile.group_id = group_id.to_owned();
+        profile.updated_at = Utc::now().to_rfc3339();
+        self.write_document(&document)
+    }
+
     pub fn toggle_connection_favorite(
         &self,
         id: &str,
@@ -2344,6 +2376,46 @@ mod tests {
             note: Some("primary server".to_owned()),
             timeout_seconds: 15,
         }
+    }
+
+    #[test]
+    fn metadata_edit_preserves_credentials_and_rejects_invalid_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("connections.json");
+        let store = AssetStore::new(path.clone(), std::sync::Arc::new(MemoryVault::default()));
+        let saved = store.save_connection(request(DEFAULT_GROUP_ID)).unwrap();
+        let group = store
+            .save_group(GroupNameRequest {
+                id: None,
+                name: "Lab".into(),
+                parent_group_id: None,
+            })
+            .unwrap();
+        store
+            .update_connection_metadata(&saved.id, " Dev ", " note ", &group.id)
+            .unwrap();
+        let snapshot = store.snapshot().unwrap();
+        let updated = &snapshot.connections[0];
+        assert_eq!(updated.name, "Dev");
+        assert_eq!(updated.note.as_deref(), Some("note"));
+        assert_eq!(updated.group_id, group.id);
+        assert_eq!(updated.credential_ref, saved.credential_ref);
+        assert!(store
+            .connection_request(&saved.id, None)
+            .unwrap()
+            .password
+            .is_some());
+        let before = std::fs::read(&path).unwrap();
+        for (name, note, target) in [
+            (" ", "", DEFAULT_GROUP_ID),
+            ("Valid", "", "missing"),
+            ("Valid", "bad\0", DEFAULT_GROUP_ID),
+        ] {
+            assert!(store
+                .update_connection_metadata(&saved.id, name, note, target)
+                .is_err());
+        }
+        assert_eq!(before, std::fs::read(path).unwrap());
     }
 
     #[test]

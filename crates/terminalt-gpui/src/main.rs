@@ -3,6 +3,7 @@ mod bridge;
 mod interactive;
 mod text_field;
 mod theme;
+mod tree;
 
 use std::{sync::Arc, time::Duration};
 
@@ -53,6 +54,8 @@ struct Workspace {
     loading: bool,
     prompt: Option<String>,
     selected: usize,
+    collapsed: std::collections::HashSet<String>,
+    editor: Option<tree::Editor>,
     scroll: gpui::ScrollHandle,
     _filter_sub: Subscription,
     asset_filter: Entity<SimpleTextField>,
@@ -79,7 +82,7 @@ impl Workspace {
         let secret_input = cx.new(|cx| SimpleTextField::new("", "SSH 密码", true, cx));
         let asset_filter = cx.new(|cx| SimpleTextField::new("", "筛选连接", false, cx));
         let filter_sub = cx.observe(&asset_filter, |view, _, cx| {
-            view.selected = 0;
+            view.select_first(cx);
             cx.notify();
         });
         // Foreground pump batching CoreEvents into GPUI state without starving frames.
@@ -130,6 +133,8 @@ impl Workspace {
             loading: false,
             prompt: None,
             selected: 0,
+            collapsed: Default::default(),
+            editor: None,
             scroll: gpui::ScrollHandle::new(),
             operation: None,
             _filter_sub: filter_sub,
@@ -574,6 +579,9 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(e) = &self.editor {
+            return self.editor_view(e, window, cx);
+        }
         if let Some(challenge) = &self.challenge {
             return challenge.dialog(window, cx);
         }

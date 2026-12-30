@@ -1,14 +1,23 @@
 use super::*;
+use crate::tree::Row;
 use terminalt_core::{
     assets::DEFAULT_GROUP_ID,
     error::AppError,
-    models::{ConnectionProfile, JumpHostRequest, SaveConnectionRequest},
+    models::{GroupNameRequest, JumpHostRequest, SaveConnectionRequest},
 };
 
 pub(super) enum Change {
     Save(Box<SaveConnectionRequest>),
     Favorite(String, bool),
     Connected(String),
+    Group(GroupNameRequest),
+    Delete(String, bool),
+    Metadata {
+        id: String,
+        name: String,
+        note: String,
+        group: String,
+    },
 }
 
 pub(super) fn profile(
@@ -97,6 +106,19 @@ impl Workspace {
                     core.assets.toggle_connection_favorite(&id, value)?;
                 }
                 Some(Change::Connected(id)) => core.assets.mark_connected(&id)?,
+                Some(Change::Group(req)) => {
+                    core.assets.save_group(req)?;
+                }
+                Some(Change::Metadata {
+                    id,
+                    name,
+                    note,
+                    group,
+                }) => core
+                    .assets
+                    .update_connection_metadata(&id, &name, &note, &group)?,
+                Some(Change::Delete(id, true)) => core.assets.delete_connection(&id)?,
+                Some(Change::Delete(id, false)) => core.assets.delete_group(&id)?,
                 None => {}
             }
             core.assets.snapshot()
@@ -107,8 +129,9 @@ impl Workspace {
                 view.loading = false;
                 match result {
                     Ok(Ok(snapshot)) => {
+                        view.editor = None;
                         view.assets = Some(snapshot);
-                        view.selected = 0;
+                        view.select_first(cx);
                     }
                     Ok(Err(e)) => view.asset_error = Some(e.message),
                     Err(_) => view.asset_error = Some("资产读取失败".into()),
@@ -171,26 +194,28 @@ impl Workspace {
         }
     }
 
-    fn matches(&self, cx: &App) -> Vec<(&ConnectionProfile, &str)> {
-        let Some(data) = &self.assets else {
-            return vec![];
-        };
-        let query = self.asset_filter.read(cx).value().trim().to_lowercase();
-        data.connections
+    pub(super) fn select_first(&mut self, cx: &App) {
+        self.selected = self
+            .matches(cx)
             .iter()
-            .filter_map(|p| {
-                let group = data
-                    .groups
-                    .iter()
-                    .find(|g| g.id == p.group_id)
-                    .map_or("", |g| g.name.as_str());
-                [p.name.as_str(), &p.host, &p.username, group]
-                    .into_iter()
-                    .chain(p.tags.iter().map(String::as_str))
-                    .any(|v| v.to_lowercase().contains(&query))
-                    .then_some((p, group))
-            })
-            .collect()
+            .position(|r| matches!(r, Row::Server(..)))
+            .unwrap_or_default();
+        self.scroll.scroll_to_item(self.selected);
+    }
+
+    pub(super) fn matches(&self, cx: &App) -> Vec<Row<'_>> {
+        self.assets
+            .as_ref()
+            .map(|data| tree::rows(data, &self.collapsed, &self.asset_filter.read(cx).value()))
+            .unwrap_or_default()
+    }
+
+    fn toggle(&mut self, id: String, i: usize, cx: &mut Context<Self>) {
+        if self.asset_filter.read(cx).value().trim().is_empty() && !self.collapsed.remove(&id) {
+            self.collapsed.insert(id);
+        }
+        self.selected = i;
+        cx.notify();
     }
 
     pub(super) fn keys(
@@ -255,13 +280,17 @@ impl Workspace {
             "s" if focused.is_some() && self.show_ssh_bar && k.modifiers.control => {
                 self.begin_ssh_inspect(true, cx)
             }
+            "f2" if search.is_focused(w) => self.edit(Some(self.selected), w, cx),
             "up" | "down" | "enter" if search.is_focused(w) => {
                 let rows = self.matches(cx);
                 if k.key == "enter" {
                     if !self.loading
-                        && let Some((p, _)) = rows.get(self.selected)
+                        && let Some(row) = rows.get(self.selected)
                     {
-                        self.saved(p.id.clone(), None, cx);
+                        match row {
+                            Row::Folder(g, _) => self.toggle(g.id.clone(), self.selected, cx),
+                            Row::Server(p, _) => self.saved(p.id.clone(), None, cx),
+                        }
                     }
                 } else if k.key == "up" {
                     self.selected = self.selected.saturating_sub(1)
@@ -310,6 +339,10 @@ impl Workspace {
                     ),
             )
             .child(self.asset_filter.clone())
+            .child(
+                Self::action_button("new-group", "新建分组", false)
+                    .on_click(cx.listener(|v, _, w, cx| v.edit(None, w, cx))),
+            )
             .children(
                 self.asset_error
                     .clone()
@@ -338,7 +371,53 @@ impl Workspace {
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .when(busy, |d| d.opacity(0.55))
-                    .children(rows.into_iter().enumerate().map(|(i, (p, group))| {
+                    .children(rows.into_iter().enumerate().map(|(i, row)| {
+                        let edit = div()
+                            .id(("edit", i))
+                            .text_color(theme::text_secondary())
+                            .p(px(4.))
+                            .child("编辑")
+                            .when(!busy, |d| {
+                                d.cursor_pointer().on_click(
+                                    cx.listener(move |v, _, w, cx| v.edit(Some(i), w, cx)),
+                                )
+                            });
+                        let (p, depth) = match row {
+                            Row::Server(p, depth) => (p, depth),
+                            Row::Folder(g, depth) => {
+                                let id = g.id.clone();
+                                let folded = self.collapsed.contains(&id)
+                                    && self.asset_filter.read(cx).value().trim().is_empty();
+                                return div()
+                                    .id(("folder", i))
+                                    .flex()
+                                    .items_center()
+                                    .h(px(32.))
+                                    .pl(px(depth as f32 * 8.))
+                                    .when(i == self.selected, |d| {
+                                        d.bg(theme::bg_elevated())
+                                            .border_l_2()
+                                            .border_color(theme::accent())
+                                    })
+                                    .child(
+                                        div()
+                                            .id(("toggle", i))
+                                            .flex_1()
+                                            .truncate()
+                                            .child(format!(
+                                                "{} {}",
+                                                if folded { "▸" } else { "▾" },
+                                                g.name
+                                            ))
+                                            .when(!busy, |d| {
+                                                d.cursor_pointer().on_click(cx.listener(
+                                                    move |v, _, _, cx| v.toggle(id.clone(), i, cx),
+                                                ))
+                                            }),
+                                    )
+                                    .when(g.id != DEFAULT_GROUP_ID, |d| d.child(edit));
+                            }
+                        };
                         let id = p.id.clone();
                         let star = id.clone();
                         let favorite = p.favorite;
@@ -348,7 +427,7 @@ impl Workspace {
                             .items_center()
                             .h(px(48.))
                             .rounded(px(7.))
-                            .px(px(6.))
+                            .pl(px(depth as f32 * 6.))
                             .when(i == self.selected, |d| {
                                 d.bg(theme::bg_elevated())
                                     .border_l_2()
@@ -371,12 +450,10 @@ impl Workspace {
                                             .truncate()
                                             .text_size(px(11.))
                                             .text_color(theme::text_secondary())
-                                            .child(format!(
-                                                "{group} · {}@{}:{}",
-                                                p.username, p.host, p.port
-                                            )),
+                                            .child(format!("{}@{}:{}", p.username, p.host, p.port)),
                                     ),
                             )
+                            .child(edit)
                             .child(
                                 div()
                                     .id(("star", i))
