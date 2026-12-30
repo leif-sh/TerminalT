@@ -1,6 +1,43 @@
 use alacritty_terminal::term::TermMode;
 use gpui::{Keystroke, Modifiers};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardShortcut {
+    Copy,
+    Paste,
+}
+
+/// Classifies copy/paste keyboard shortcuts before falling back to terminal byte encoding.
+pub fn classify_clipboard_shortcut(
+    keystroke: &Keystroke,
+    has_selection: bool,
+) -> Option<ClipboardShortcut> {
+    let mods = keystroke.modifiers;
+    let key = keystroke.key.as_str();
+
+    if mods.alt || mods.platform {
+        return None;
+    }
+
+    if mods.control && key.eq_ignore_ascii_case("v") {
+        return Some(ClipboardShortcut::Paste);
+    }
+    if mods.shift && !mods.control && key == "insert" {
+        return Some(ClipboardShortcut::Paste);
+    }
+    if mods.control && mods.shift && key.eq_ignore_ascii_case("c") {
+        return Some(ClipboardShortcut::Copy);
+    }
+    if mods.control && !mods.shift && key == "insert" {
+        return Some(ClipboardShortcut::Copy);
+    }
+    if mods.control && !mods.shift && key.eq_ignore_ascii_case("c") {
+        return has_selection.then_some(ClipboardShortcut::Copy);
+    }
+
+    None
+}
+
 /// Encodes a GPUI `Keystroke` into terminal escape bytes.
 ///
 /// On Windows, plain printable characters (no `control` and no `alt` modifiers)
@@ -250,6 +287,42 @@ mod tests {
         assert_eq!(
             encode_paste("ls\n", TermMode::BRACKETED_PASTE),
             b"\x1b[200~ls\r\x1b[201~".to_vec()
+        );
+    }
+
+    #[test]
+    fn classifies_clipboard_shortcuts_for_copy_paste_and_sigint() {
+        assert_eq!(
+            classify_clipboard_shortcut(&ks("v", true, false, false), false),
+            Some(ClipboardShortcut::Paste)
+        );
+        assert_eq!(
+            classify_clipboard_shortcut(&ks("v", true, false, true), false),
+            Some(ClipboardShortcut::Paste)
+        );
+        assert_eq!(
+            classify_clipboard_shortcut(&ks("insert", false, false, true), false),
+            Some(ClipboardShortcut::Paste)
+        );
+        assert_eq!(
+            classify_clipboard_shortcut(&ks("c", true, false, true), false),
+            Some(ClipboardShortcut::Copy)
+        );
+        assert_eq!(
+            classify_clipboard_shortcut(&ks("insert", true, false, false), false),
+            Some(ClipboardShortcut::Copy)
+        );
+        assert_eq!(
+            classify_clipboard_shortcut(&ks("c", true, false, false), true),
+            Some(ClipboardShortcut::Copy)
+        );
+        assert_eq!(
+            classify_clipboard_shortcut(&ks("c", true, false, false), false),
+            None
+        );
+        assert_eq!(
+            classify_clipboard_shortcut(&ks("v", true, true, false), false),
+            None
         );
     }
 }

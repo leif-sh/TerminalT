@@ -18,7 +18,9 @@ use gpui::{
 use crate::{
     colors::{TerminalPalette, resolve_color},
     emulator::{DEFAULT_SCROLLING_HISTORY, TerminalEmulator},
-    input::{encode_paste, keystroke_to_terminal_bytes},
+    input::{
+        ClipboardShortcut, classify_clipboard_shortcut, encode_paste, keystroke_to_terminal_bytes,
+    },
 };
 
 const DEFAULT_COLUMNS: u16 = 100;
@@ -228,32 +230,25 @@ impl TerminalView {
         if !self.preedit_text.is_empty() {
             return;
         }
-        let mods = event.keystroke.modifiers;
-        let key = event.keystroke.key.as_str();
 
         // Copy / Paste shortcuts
-        if mods.control && mods.shift && !mods.alt {
-            if key.eq_ignore_ascii_case("c") {
+        let has_selection = self.emulator.selected_text().is_some();
+        match classify_clipboard_shortcut(&event.keystroke, has_selection) {
+            Some(ClipboardShortcut::Copy) => {
                 self.copy_selection(cx);
+                if !event.keystroke.modifiers.shift {
+                    self.emulator.clear_selection();
+                }
                 cx.stop_propagation();
+                cx.notify();
                 return;
             }
-            if key.eq_ignore_ascii_case("v") {
+            Some(ClipboardShortcut::Paste) => {
                 self.paste_clipboard(cx);
                 cx.stop_propagation();
                 return;
             }
-        }
-        if mods.control
-            && !mods.shift
-            && !mods.alt
-            && key.eq_ignore_ascii_case("c")
-            && self.copy_selection(cx)
-        {
-            self.emulator.clear_selection();
-            cx.stop_propagation();
-            cx.notify();
-            return;
+            None => {}
         }
 
         if let Some(bytes) = keystroke_to_terminal_bytes(&event.keystroke, self.emulator.mode()) {
