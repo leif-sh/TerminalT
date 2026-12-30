@@ -1,0 +1,12 @@
+[package]
+name = "terminalt-terminal"
+version = "0.1.0"
+description = "alacritty_terminal wrapper, OSC 7 scanner, and GPUI terminal view for TerminalT"
+authors = ["TerminalT Contributors"]
+license = "MIT"
+edition = "2024"
+
+[dependencies]
+alacritty_terminal = "0.26.0"
+gpui = "=0.2.2"
+log = "0.4"

@@ -1,0 +1,16 @@
+[package]
+name = "terminalt-gpui"
+version = "0.1.0"
+description = "GPUI native Windows terminal client for TerminalT (M1 vertical slice)"
+authors = ["TerminalT Contributors"]
+license = "MIT"
+edition = "2024"
+
+[dependencies]
+gpui = "=0.2.2"
+terminalt-core = { path = "../terminalt-core" }
+terminalt-terminal = { path = "../terminalt-terminal" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+uuid = { version = "1", features = ["v4"] }
+zeroize = "1"
+log = "0.4"
