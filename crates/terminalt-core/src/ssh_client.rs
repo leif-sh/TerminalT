@@ -5004,6 +5004,7 @@ mod tests {
 
     #[derive(Clone)]
     struct TestServer {
+        first_round_complete: bool,
         channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
         startup_output: Arc<Vec<u8>>,
         remote_forwards: RemoteForwardCancellations,
@@ -5016,6 +5017,7 @@ mod tests {
     impl Default for TestServer {
         fn default() -> Self {
             Self {
+                first_round_complete: false,
                 channels: Arc::default(),
                 startup_output: Arc::new(b"terminal-ready\r\n".to_vec()),
                 remote_forwards: Arc::default(),
@@ -5438,6 +5440,40 @@ mod tests {
             _: &str,
             response: Option<Response<'a>>,
         ) -> Result<Auth, Self::Error> {
+            if user == "multi-round" {
+                return Ok(match response {
+                    None => Auth::Partial {
+                        name: Cow::Borrowed("Identity"),
+                        instructions: Cow::Borrowed("Enter account and PIN"),
+                        prompts: Cow::Owned(vec![
+                            (Cow::Borrowed("Account"), true),
+                            (Cow::Borrowed("PIN"), false),
+                        ]),
+                    },
+                    Some(mut answers) if !self.first_round_complete => {
+                        if answers.next().as_deref() != Some(b"dev")
+                            || answers.next().as_deref() != Some(b"1234")
+                            || answers.next().is_some()
+                        {
+                            return Ok(Auth::reject());
+                        }
+                        self.first_round_complete = true;
+                        Auth::Partial {
+                            name: Cow::Borrowed("Verification"),
+                            instructions: Cow::Borrowed(""),
+                            prompts: Cow::Owned(vec![(Cow::Borrowed("Code"), false)]),
+                        }
+                    }
+                    Some(mut answers) => {
+                        if answers.next().as_deref() == Some(b"654321") && answers.next().is_none()
+                        {
+                            Auth::Accept
+                        } else {
+                            Auth::reject()
+                        }
+                    }
+                });
+            }
             if user != "terminalt" {
                 return Ok(Auth::reject());
             }
@@ -5923,6 +5959,141 @@ eth0: 100000 100 0 0 0 0 0 0 50000 50 0 0 0 0 0 0
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(pool.acquire("saved-route").unwrap().is_none());
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn keyboard_interactive_core_retries_after_cancel_and_rejection() {
+        use crate::{
+            models::{
+                AuthenticationPromptAnswer, AuthenticationPromptResponse, HostKeyAction,
+                HostKeyApproval, HostKeyStatus,
+            },
+            runtime::{ChannelEventSink, CoreEvent, CoreServices},
+        };
+        let (address, fingerprint, server) = start_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (sink, mut events) = ChannelEventSink::new(64);
+        let core = CoreServices::new(
+            dir.path().into(),
+            dir.path().into(),
+            sink,
+            tokio::runtime::Handle::current(),
+        );
+        let mut target = request(address, AuthType::KeyboardInteractive);
+        target.username = "multi-round".into();
+        target.password = None;
+        let flow = async {
+            let inspection = super::inspect_route_host_key(
+                core.clone(),
+                "inspect".into(),
+                target.clone(),
+                core.known_hosts_path(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(inspection.status, HostKeyStatus::Unknown);
+            assert_eq!(inspection.fingerprint_sha256, fingerprint);
+            for operation in ["cancel", "reject", "success"] {
+                let approval = HostKeyApproval {
+                    fingerprint_sha256: fingerprint.clone(),
+                    action: HostKeyAction::TrustNew,
+                };
+                let session = tokio::spawn(super::start_session(
+                    core.clone(),
+                    operation.into(),
+                    target.clone(),
+                    approval,
+                    core.known_hosts_path(),
+                ));
+                let mut previous = None;
+                for round in 0..2 {
+                    let prompt = loop {
+                        if let CoreEvent::AuthenticationPrompt(p) = events.recv().await.unwrap() {
+                            break p;
+                        }
+                    };
+                    assert_eq!(prompt.operation_id, operation);
+                    assert_eq!(prompt.target, format!("multi-round@{address}"));
+                    assert_eq!(prompt.connection_title, target.name);
+                    let echo: Vec<_> = prompt.prompts.iter().map(|p| p.echo).collect();
+                    assert_eq!(
+                        echo,
+                        if round == 0 {
+                            vec![true, false]
+                        } else {
+                            vec![false]
+                        }
+                    );
+                    if let Some(stale) = previous.take() {
+                        assert_eq!(
+                            core.auth_broker.respond(stale).unwrap_err().code,
+                            "AUTH-PROMPT-STALE"
+                        );
+                    }
+                    let values = if round == 0 {
+                        vec!["dev", "1234"]
+                    } else if operation == "reject" {
+                        vec!["invalid"]
+                    } else {
+                        vec!["654321"]
+                    };
+                    let response = AuthenticationPromptResponse {
+                        operation_id: prompt.operation_id,
+                        prompt_id: prompt.prompt_id,
+                        answers: prompt
+                            .prompts
+                            .into_iter()
+                            .zip(values)
+                            .map(|(p, v)| AuthenticationPromptAnswer {
+                                id: p.id,
+                                value: v.into(),
+                            })
+                            .collect(),
+                    };
+                    if round == 1 && operation == "cancel" {
+                        core.auth_broker.cancel_operation(operation).unwrap();
+                        assert_eq!(
+                            core.auth_broker.respond(response).unwrap_err().code,
+                            "AUTH-PROMPT-STALE"
+                        );
+                    } else {
+                        previous = Some(response.clone());
+                        core.auth_broker.respond(response).unwrap();
+                    }
+                }
+                let result = session.await.unwrap();
+                if operation == "success" {
+                    let state = result.unwrap();
+                    assert_eq!(
+                        core.known_hosts.list().unwrap()[0].fingerprint_sha256,
+                        fingerprint
+                    );
+                    loop {
+                        if let CoreEvent::SessionOutput(output) = events.recv().await.unwrap() {
+                            assert_eq!(output.session_id, state.id);
+                            assert_eq!(output.data, b"terminal-ready\r\n");
+                            break;
+                        }
+                    }
+                    core.sessions.close(&state.id).unwrap();
+                } else {
+                    let error = result.expect_err("authentication must not succeed");
+                    assert_eq!(
+                        error.code,
+                        if operation == "cancel" {
+                            "OPERATION-CANCELLED"
+                        } else {
+                            "AUTH-INTERACTIVE-REJECTED"
+                        }
+                    );
+                    assert!(core.known_hosts.list().unwrap().is_empty());
+                }
+            }
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(10), flow).await;
+        let _ = core.shutdown_bounded(Duration::from_secs(2)).await;
+        server.abort();
+        outcome.unwrap();
     }
 
     #[tokio::test]
